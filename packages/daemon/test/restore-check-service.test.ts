@@ -9,6 +9,7 @@ import {
   RestoreCheckService,
   type RestoreCheckDeps,
   type NodeInventoryEntry,
+  type CheckEntry,
 } from "../src/domain/restore-check-service.js";
 
 const RELAY_PATH = "/custom-instance/state/claude-activity-hooks/activity-relay.cjs";
@@ -72,7 +73,7 @@ function startupContextProbe(options?: {
   status?: "ok" | "missing" | "malformed" | "probe_error";
   evidence?: string;
   resolvedStartupFiles?: Array<{ absolutePath: string; required: boolean; path?: string; deliveryHint?: string; ownerRoot?: string }>;
-  projectionEntries?: Array<{ absolutePath: string; effectiveId?: string; category?: string; sourcePath?: string; resourceType?: string }>;
+  projectionEntries?: Array<{ absolutePath: string; effectiveId?: string; category?: string; sourcePath?: string; resourceType?: string; resourcePath?: string }>;
   runtime?: string;
 }) {
   if (options?.status && options.status !== "ok") {
@@ -93,7 +94,7 @@ function startupContextProbe(options?: {
 function mockDeps(overrides?: Partial<RestoreCheckDeps & {
   getStartupContext: (nodeId: string) => unknown;
 }>): RestoreCheckDeps {
-  return {
+  const deps: RestoreCheckDeps = {
     stateDir: "/custom-instance",
     listRigs: () => [{ rigId: "rig-1", name: "test-rig" }],
     getNodeInventory: () => [
@@ -109,12 +110,14 @@ function mockDeps(overrides?: Partial<RestoreCheckDeps & {
       } as NodeInventoryEntry,
     ],
     hasSnapshot: () => true,
-    // Independent fixture for the newly shared snapshot pre-validation.
+    // Independent fixture for the newly shared snapshot pre-validation. Its nodes are the rig's seats, as a snapshot of
+    // the rig records them, so restore's membership includes every seat the test's inventory has.
     getRestoreInputs: (rigId) => ({
       snapshot: { id: "snap-1", kind: "full", data: {
         rig: { id: rigId, name: "test-rig", createdAt: "", updatedAt: "" },
-        nodes: [], sessions: [], edges: [], checkpoints: {},
-      } },
+        nodes: deps.getNodeInventory(rigId).flatMap((node) => node.nodeId ? [{ id: node.nodeId, logicalId: node.logicalId }] : []),
+        sessions: [], edges: [], checkpoints: {},
+      } } as never,
       servicesRecord: null,
     }),
     getLatestSnapshot: () => null,
@@ -127,9 +130,237 @@ function mockDeps(overrides?: Partial<RestoreCheckDeps & {
     getClaudeActivityHookEvents: () => ["SessionStart", "UserPromptSubmit"],
     ...overrides,
   };
+  return deps;
 }
 
 describe("RestoreCheckService", () => {
+  describe("kept-down restore demand", () => {
+    function fixture(drained = true) {
+      const pool = claudeNode({ nodeId: "pool-node", logicalId: "pool.s1", canonicalSessionName: "pool-s1@test-rig",
+        sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null,
+        resumeType: "claude-session", resumeToken: "pool-token" });
+      const nodes = [claudeNode(), pool];
+      const deps = mockDeps({ getNodeInventory: () => nodes });
+      const inputs = deps.getRestoreInputs;
+      const poolState = { drainedByLogicalId: new Map(drained ? [[pool.logicalId, pool.nodeId!]] : []), warnings: [] as string[] };
+      deps.getRestoreInputs = rigId => ({ ...inputs(rigId), poolState });
+      const check = () => new RestoreCheckService(deps).check({ noQueue: true, noHooks: true }) as any;
+      const seatCheck = (result: any, kind: string) => result.checks.find((entry: CheckEntry) =>
+        entry.check === `seat.${pool.canonicalSessionName ?? pool.logicalId}.${kind}`);
+      return { pool, nodes, deps, poolState, check, seatCheck };
+    }
+
+    it.each(["detached", "attached"])("retains known pool facts and warnings when the current-state roster read fails: %s", sessionStatus => {
+      const f = fixture(); f.pool.sessionStatus = sessionStatus; f.pool.startupStatus = "failed";
+      f.pool.resumeType = null; f.pool.resumeToken = null;
+      f.deps.getStartupContext = id => id === f.pool.nodeId
+        ? startupContextProbe({ status: "missing", evidence: "Pool startup context missing" }) : startupContextProbe();
+      f.poolState.warnings.push("Pool observation warning retained");
+      f.deps.getRestoreInputs = () => ({ currentStateRehydrate: { ok: true, blockers: [] }, reason: "No usable snapshot", poolState: f.poolState });
+      f.deps.getMaterializedRoster = () => { throw new Error("roster read failed"); };
+      const result = f.check();
+      expect(result.verdict).toBe("unknown");
+      expect(result.recovery).toMatchObject({ status: "unknown", actions: [] });
+      expect(result.checks.find((entry: CheckEntry) => entry.check.endsWith(".restore-preconditions")).evidence)
+        .toContain("Pool observation warning retained");
+      expect(f.seatCheck(result, "readiness")).toMatchObject({ status: "yellow", evidence: expect.stringContaining("drained") });
+      expect(f.seatCheck(result, "startup-context")).toMatchObject({ status: "yellow" });
+    });
+
+    it("retains a known pool fact when restore inputs are returned unavailable", () => {
+      const f = fixture();
+      f.pool.resumeToken = null;
+      f.deps.getStartupContext = id => id === f.pool.nodeId
+        ? startupContextProbe({ status: "missing", evidence: "Pool startup context missing" }) : startupContextProbe();
+      f.deps.getRestoreInputs = () => ({ unavailable: "snapshot selection failed", poolState: f.poolState });
+      expect(f.check()).toMatchObject({ verdict: "unknown", recovery: { status: "unknown", actions: [] } });
+    });
+
+    it("does not demote an ordinary seat after a failed pool read and unknown roster", () => {
+      const f = fixture(false);
+      f.pool.resumeToken = null;
+      f.deps.getStartupContext = id => id === f.pool.nodeId
+        ? startupContextProbe({ status: "missing", evidence: "Ordinary startup context missing" }) : startupContextProbe();
+      f.poolState.warnings.push("seat pool read failed");
+      f.deps.getRestoreInputs = () => ({ currentStateRehydrate: { ok: true, blockers: [] }, reason: "No usable snapshot", poolState: f.poolState });
+      f.deps.getMaterializedRoster = () => { throw new Error("roster read failed"); };
+      const result = f.check();
+      expect(result.verdict).toBe("not_restorable");
+      expect(f.seatCheck(result, "startup-context").status).toBe("red");
+      expect(result.checks.find((entry: CheckEntry) => entry.check.endsWith(".restore-preconditions")).evidence).toContain("seat pool read failed");
+    });
+
+    it.each(["detached", "running", "attached"])("does not demand a restore for a drained agent, with real %s counts", status => {
+      const f = fixture(); f.pool.sessionStatus = status;
+      const result = f.check();
+      expect(result.recovery).toMatchObject({ status: "not_needed", actions: [] });
+      expect(result.rigs[0]).toMatchObject({ expectedNodes: 2, runningReadyNodes: status === "detached" ? 1 : 2 });
+      if (status !== "detached") expect(f.seatCheck(result, "readiness").evidence).not.toContain("Seat not running/ready");
+      if (status === "detached") expect(result.recovery.summary).not.toContain("All observable rigs are already running/ready");
+    });
+
+    it("still recommends recovery for a stopped ordinary resumable seat", () => {
+      const f = fixture(false); const result = f.check();
+      expect(result.recovery).toMatchObject({ status: "actionable", actions: [expect.objectContaining({ blocking: true, command: expect.stringContaining("rig up --existing") })] });
+      expect(result.rigs[0]).toMatchObject({ expectedNodes: 2, runningReadyNodes: 1 });
+    });
+
+    it.each(["missing", "malformed", "probe_error", "required-file-missing"])("does not require a drained agent's %s startup inputs or prescribe repairs", kind => {
+      const f = fixture();
+      f.deps.getStartupContext = id => id !== f.pool.nodeId ? startupContextProbe()
+        : kind === "required-file-missing" ? startupContextProbe({ resolvedStartupFiles: [{ path: "role.md", absolutePath: "/missing/pool-role.md", ownerRoot: "/missing", required: true }] })
+        : startupContextProbe({ status: kind as "missing" | "malformed" | "probe_error", evidence: "Pool context unavailable" });
+      f.deps.exists = name => name !== "/missing/pool-role.md";
+      const result = f.check();
+      expect(result.verdict).not.toBe("unknown");
+      expect(result.verdict).not.toBe("not_restorable");
+      expect(f.seatCheck(result, "startup-context")).toMatchObject({ status: "yellow", remediation: "", evidence: expect.stringContaining("drained pool agent, not started") });
+      expect(f.seatCheck(result, "resume-path")).toMatchObject({ status: "yellow", remediation: "" });
+      expect(result.repairPacket ?? []).not.toEqual(expect.arrayContaining([expect.objectContaining({ command: expect.stringContaining("pool-role.md") })]));
+    });
+
+    it("does not demand a canonical identity for a stopped drained agent", () => {
+      const f = fixture(); f.pool.canonicalSessionName = null;
+      const result = f.check();
+      expect(f.seatCheck(result, "readiness")).toMatchObject({ status: "yellow", evidence: expect.stringContaining("drained") });
+      expect(result.recovery).toMatchObject({ status: "not_needed", actions: [] });
+      expect(result.rigs[0]).toMatchObject({ expectedNodes: 2, runningReadyNodes: 1 });
+    });
+
+    it.each([false, true])("keeps recorded transcripts but prescribes no unused transcript repair: present=%s", present => {
+      const f = fixture();
+      f.deps.exists = name => !name.endsWith(".log") || present;
+      const result = f.check();
+      const transcript = f.seatCheck(result, "transcript");
+      expect(transcript.status).toBe(present ? "green" : "yellow");
+      expect(transcript.remediation).toBe("");
+      if (!present) expect(transcript.evidence).toContain("drained pool agent, not started");
+    });
+
+    it.each(["detached", "running"])("checks live hook readiness but prescribes no unused launch hook repair: %s", status => {
+      const f = fixture(); f.pool.sessionStatus = status;
+      f.deps.getStartupContext = id => id === f.pool.nodeId
+        ? startupContextProbe({ status: "missing", evidence: "Pool startup context missing" }) : startupContextProbe();
+      const result = new RestoreCheckService(f.deps).check({ noQueue: true, noHooks: false }) as any;
+      const hooks = f.seatCheck(result, "hooks");
+      if (status === "detached") expect(hooks).toMatchObject({ status: "yellow", remediation: "", evidence: expect.stringContaining("drained pool agent, not started") });
+      else expect(hooks.remediation).toContain("startup context");
+    });
+
+    it("does not hide a live drained agent's missing identity", () => {
+      const f = fixture(); f.pool.canonicalSessionName = null; f.pool.sessionStatus = "running";
+      expect(f.seatCheck(f.check(), "readiness")).toMatchObject({ status: "red", evidence: "Missing canonical session identity" });
+    });
+  });
+  describe("seats stopped before their first start, beside drained pool agents", () => {
+    function fixture() {
+      const ordinary = claudeNode();
+      const pool = claudeNode({ nodeId: "pool-node", logicalId: "pool.s1", canonicalSessionName: "pool-s1@test-rig",
+        sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null,
+        resumeType: "claude-session", resumeToken: "pool-token" });
+      // A seat whose only launch ended before it was ready, then a person stopped it.
+      const stopped = claudeNode({ nodeId: "new-node", logicalId: "dev.new", canonicalSessionName: "dev-new@test-rig",
+        sessionStatus: "exited", startupStatus: "failed", tmuxAttachCommand: null, resumeType: null, resumeToken: null });
+      const nodes = [ordinary, pool, stopped];
+      const deps = mockDeps({ getNodeInventory: () => nodes,
+        getStartupContext: id => id === ordinary.nodeId ? startupContextProbe()
+          : startupContextProbe({ status: "missing", evidence: "No startup context saved" }) });
+      const inputs = deps.getRestoreInputs;
+      const kept = {
+        poolState: { drainedByLogicalId: new Map([[pool.logicalId, pool.nodeId!]]), warnings: [] as string[] },
+        stoppedBeforeStart: new Set([stopped.nodeId!]),
+      };
+      deps.getRestoreInputs = rigId => ({ ...inputs(rigId), ...kept });
+      const check = () => new RestoreCheckService(deps).check({ noQueue: true, noHooks: true }) as any;
+      const seatCheck = (result: any, node: NodeInventoryEntry, kind: string) => result.checks.find((entry: CheckEntry) =>
+        entry.check === `seat.${node.canonicalSessionName ?? node.logicalId}.${kind}`);
+      return { ordinary, pool, stopped, deps, kept, check, seatCheck };
+    }
+
+    it("demands no restore for either kept seat, and names each one's own reason", () => {
+      const f = fixture(); const result = f.check();
+      expect(result.recovery).toMatchObject({ status: "not_needed", actions: [] });
+      expect(result.verdict).not.toBe("not_restorable");
+      expect(result.rigs[0]).toMatchObject({ expectedNodes: 3, runningReadyNodes: 1 });
+      const readiness = f.seatCheck(result, f.stopped, "readiness");
+      expect(readiness).toMatchObject({ status: "yellow", remediation: "" });
+      expect(readiness.evidence).toContain("stopped before its first start, not started. Start it with: rig launch test-rig dev.new");
+      expect(readiness.evidence).not.toContain("pool");
+      expect(f.seatCheck(result, f.pool, "readiness").evidence).toContain("drained pool agent, not started");
+      // Its missing startup context is a caveat for a seat restore doesn't start, with no repair.
+      for (const kind of ["startup-context", "resume-path"]) {
+        expect(f.seatCheck(result, f.stopped, kind)).toMatchObject({ status: "yellow", remediation: "",
+          evidence: expect.stringContaining("stopped before its first start, not started") });
+      }
+      expect(JSON.stringify(result.repairPacket ?? [])).not.toContain("dev.new");
+    });
+
+    it("still recommends recovery for an ordinary stopped resumable seat beside them", () => {
+      const f = fixture();
+      Object.assign(f.ordinary, { sessionStatus: "detached", tmuxAttachCommand: null, resumeType: "claude-session", resumeToken: "saved-token" });
+      const result = f.check();
+      expect(result.recovery).toMatchObject({ status: "actionable",
+        actions: [expect.objectContaining({ blocking: true, command: expect.stringContaining("rig up --existing") })] });
+      expect(result.rigs[0]).toMatchObject({ expectedNodes: 3, runningReadyNodes: 0 });
+      expect(f.seatCheck(result, f.stopped, "readiness").evidence).toContain("stopped before its first start, not started");
+      expect(f.seatCheck(result, f.pool, "readiness").evidence).toContain("drained pool agent, not started");
+    });
+
+    it.each(["unavailable", "no usable snapshot"])("keeps both kept seats when restore's inputs are %s", kind => {
+      const f = fixture();
+      f.deps.getRestoreInputs = () => kind === "unavailable"
+        ? { unavailable: "snapshot selection failed", ...f.kept }
+        : { currentStateRehydrate: { ok: true, blockers: [] }, reason: "No usable snapshot", ...f.kept };
+      const result = f.check();
+      expect(result.recovery.actions).toEqual([]);
+      expect(result.recovery.status).toBe(kind === "unavailable" ? "unknown" : "not_needed");
+      expect(f.seatCheck(result, f.stopped, "readiness")).toMatchObject({ status: "yellow",
+        evidence: expect.stringContaining("stopped before its first start, not started") });
+      expect(f.seatCheck(result, f.pool, "readiness").evidence).toContain("drained pool agent, not started");
+      expect(f.seatCheck(result, f.stopped, "startup-context").status).toBe("yellow");
+    });
+
+    it("gives the pool's reason to a seat in both sets", () => {
+      const f = fixture(); f.kept.stoppedBeforeStart.add(f.pool.nodeId!);
+      const evidence = f.seatCheck(f.check(), f.pool, "readiness").evidence;
+      expect(evidence).toContain("drained pool agent, not started");
+      expect(evidence).not.toContain("stopped before its first start");
+    });
+
+    it.each(["drained", "stopped"])("keeps a running, ready %s seat's own startup-context and resume-path checks", kind => {
+      const f = fixture(); const node = kind === "drained" ? f.pool : f.stopped;
+      Object.assign(node, { sessionStatus: "running", startupStatus: "ready" });
+      f.deps.getStartupContext = () => startupContextProbe();
+      const result = f.check();
+      expect(f.seatCheck(result, node, "startup-context")).toMatchObject({ status: "green" });
+      const resumePath = f.seatCheck(result, node, "resume-path");
+      expect(resumePath.evidence).toBe("No attach command available");
+      expect(resumePath.evidence).not.toContain("not started");
+    });
+  });
+
+  it.each([false, true])("r3 kept-down resume wording: drained=%s", drained => {
+    const deps = mockDeps({
+      getNodeInventory: () => [claudeNode({ sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null,
+        resumeType: "claude-session", resumeToken: "saved-token" })],
+      getStartupContext: () => startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }),
+    });
+    const inputs = deps.getRestoreInputs;
+    deps.getRestoreInputs = rigId => ({ ...inputs(rigId), poolState: {
+      drainedByLogicalId: new Map(drained ? [["dev.impl", "node-1"]] : []), warnings: [],
+    } });
+    const result = new RestoreCheckService(deps).check({ noQueue: true, noHooks: true }) as any;
+    const check = result.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.startup-context");
+    expect(check.status).toBe("yellow");
+    if (drained) {
+      expect(check.evidence).toContain("drained pool agent, not started");
+      expect(check.evidence).not.toContain("saved conversation");
+      expect(check.remediation).not.toContain("restore it");
+    } else {
+      expect(check.evidence).toContain("saved conversation without replaying a saved startup plan");
+    }
+  });
+
   it.each(["ready", "failed", "attention_required"])("identity projection advice preserves the stored %s outcome", stored => {
     const db = createFullTestDb();
     try {
@@ -947,7 +1178,7 @@ describe("RestoreCheckService", () => {
     expect(hookChecks).toHaveLength(0);
   });
 
-  it.each([undefined, "*", "startup|resume", "startup, resume", "^(startup|resume)$"].flatMap(matcher => ["node", "'/runtime/node'"].map(executable => ({ matcher, executable }))))("checks usable selected activity-hook matcher $matcher / $executable", ({ matcher, executable }) => {
+  it.each([undefined, "*", "startup|resume", "startup, resume", "^(startup|resume)$"].flatMap(matcher => ["node", "'/runtime/node'", "exec node", "exec '/runtime/node'"].map(executable => ({ matcher, executable }))))("checks usable selected activity-hook matcher $matcher / $executable", ({ matcher, executable }) => {
     const cwd = path.join(os.tmpdir(), "restore-check-activity-seat");
     const settingsPath = path.join(cwd, ".claude", "settings.local.json");
     const relayPath = RELAY_PATH;
@@ -1043,7 +1274,7 @@ describe("RestoreCheckService", () => {
     expect(hook?.evidence).toContain("UserPromptSubmit");
   });
 
-  it.each(["managed", "plugin", "both"])("keeps old equal-version %s delivery ready without the optional diagnostic", channel => {
+  it.each(["managed", "plugin", "both"])("keeps old equal-version %s delivery ready without the optional diagnostic or elicitation hooks", channel => {
     const cwd = "/fixture-project", pluginDir = "/custom-instance/plugins/openrig-core";
     const settingsPath = path.join(cwd, ".claude/settings.local.json");
     const oldEvents = ["SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop", "StopFailure", "Notification"];
@@ -1065,7 +1296,8 @@ describe("RestoreCheckService", () => {
     const service = new RestoreCheckService(mockDeps({
       getNodeInventory: () => [claudeNode({ cwd })],
       getStartupContext: () => startupContextProbe({ projectionEntries }),
-      getClaudeActivityHookEvents: () => ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolBatch", "Stop", "StopFailure", "Notification"],
+      getClaudeActivityHookEvents: () => ["SessionStart", "UserPromptSubmit", "PermissionRequest", "Elicitation", "ElicitationResult",
+        "PostToolBatch", "Stop", "StopFailure", "Notification"],
       exists: file => files.has(file) || file.endsWith("host-infra.json"),
       readFile: file => files.get(file) ?? VALID_HOST_INFRA_DECLARATION,
     }));
@@ -1092,7 +1324,9 @@ describe("RestoreCheckService", () => {
     }));
     const hook = service.check({}).checks.find(entry => entry.check === "seat.dev-impl@test-rig.hooks");
     expect(hook?.status).toBe("yellow");
-    expect(hook?.evidence).toContain("missing relay entries for: Stop");
+    expect(hook?.evidence).toContain("Stop");
+    expect(hook?.evidence).toContain("launch settings");
+    expect(hook?.remediation).toBe("");
   });
 
   it("treats deliberately unselected Claude activity hooks as not applicable", () => {
@@ -1133,11 +1367,118 @@ describe("RestoreCheckService", () => {
     expect(reads).toBe(1);
   });
 
+  // A seat that isn't running is named by what restore does with it; it blocks the rig only when restore can't bring it back.
+  it.each([
+    ["kept attached as an external CLI", { attachmentType: "external_cli" }, null, "Restore leaves this seat as it is: it's attached as an external CLI"],
+    ["outside the roster restore uses", {}, [], "Restore leaves this seat as it is: it isn't in the roster this restore uses"],
+    ["brought back from its saved startup context", { restorePolicy: "relaunch_fresh" }, null, "restore brings it back from its saved startup context"],
+  ] as const)("a detached seat %s reads yellow, named, and doesn't block the rig", (_label, seat, rosterIds, said) => {
+    const result = new RestoreCheckService(mockDeps({
+      getNodeInventory: () => [claudeNode({ sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null, ...seat })],
+      ...(rosterIds ? { getRestoreInputs: (rigId: string) => ({
+        snapshot: { id: "snap-1", kind: "full", data: { rig: { id: rigId, name: "test-rig", createdAt: "", updatedAt: "" },
+          nodes: [], sessions: [], edges: [], checkpoints: {}, topologyRoster: { version: 1, source: "materialized_topology", intendedNodeIds: [...rosterIds] } } },
+        servicesRecord: null,
+      }) as never } : {}),
+    })).check({ noQueue: true, noHooks: true }) as any;
+    const readiness = result.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness");
+    expect(readiness).toMatchObject({ status: "yellow", evidence: expect.stringContaining(said) });
+    expect(result.checks.filter((entry: { status: string }) => entry.status === "red")).toEqual([]);
+    expect(result.verdict).not.toBe("not_restorable");
+  });
+
+  const emptyRosterInputs = (rigId: string) => ({
+    snapshot: { id: "snap-1", kind: "full", data: { rig: { id: rigId, name: "test-rig", createdAt: "", updatedAt: "" },
+      nodes: [], sessions: [], edges: [], checkpoints: {}, topologyRoster: { version: 1, source: "materialized_topology", intendedNodeIds: [] } } },
+    servicesRecord: null,
+  }) as never;
+
+  // A running, ready seat keeps its true readiness, and restore-check names what restore would do with it beside that, in
+  // compact output too.
+  it.each([
+    ["kept attached as an external CLI", { attachmentType: "external_cli" }, false, "it's attached as an external CLI"],
+    ["outside the roster restore uses", {}, true, "it isn't in the roster this restore uses"],
+  ] as const)("a running, ready seat %s is named with what restore does", (_label, seat, emptyRoster, said) => {
+    const result = new RestoreCheckService(mockDeps({
+      getNodeInventory: () => [claudeNode(seat)],
+      ...(emptyRoster ? { getRestoreInputs: emptyRosterInputs } : {}),
+    })).check({ compact: true, noQueue: true, noHooks: true }) as any;
+    const readiness = result.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness");
+    expect(readiness).toMatchObject({ status: "yellow", evidence: expect.stringContaining(`Seat running and ready: dev-impl@test-rig. Restore leaves this seat as it is: ${said}`) });
+    expect(result.rigs[0]).toMatchObject({ runningReadyNodes: 1 });
+    expect(result.verdict).toBe("restorable_with_caveats");
+  });
+
+  // Restore doesn't launch a seat it leaves as it is, so that seat's missing startup context or startup file doesn't block
+  // the rig; it's still named.
+  it.each([
+    ["external CLI", "no saved startup context", { attachmentType: "external_cli" }, false, startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" })],
+    ["roster-excluded", "no saved startup context", {}, true, startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" })],
+    ["external CLI", "a missing required startup file", { attachmentType: "external_cli" }, false, startupContextProbe({ resolvedStartupFiles: [{ absolutePath: "/gone/notes.md", required: true }] })],
+    ["roster-excluded", "a missing required startup file", {}, true, startupContextProbe({ resolvedStartupFiles: [{ absolutePath: "/gone/notes.md", required: true }] })],
+  ] as const)("a detached %s seat with %s and no resume token doesn't block the rig", (_kind, _missing, seat, emptyRoster, context) => {
+    const result = new RestoreCheckService(mockDeps({
+      getNodeInventory: () => [claudeNode({ sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null, ...seat })],
+      getStartupContext: () => context,
+      exists: (target: string) => target !== "/gone/notes.md",
+      ...(emptyRoster ? { getRestoreInputs: emptyRosterInputs } : {}),
+    })).check({ noQueue: true, noHooks: true }) as any;
+    const startup = result.checks.find((entry: { check: string }) => entry.check.startsWith("seat.dev-impl@test-rig.startup"));
+    expect(startup).toMatchObject({ status: "yellow", evidence: expect.stringContaining("Restore doesn't launch this seat") });
+    expect(result.checks.filter((entry: { status: string }) => entry.status === "red")).toEqual([]);
+    expect(result.verdict).toBe("restorable_with_caveats");
+  });
+
+  // A snapshot from before rosters were recorded restores its own nodes, so restore skips a seat added since. restore-check
+  // reads that same membership: the later seat is left as it is, never brought back, and its startup inputs don't block.
+  it.each([
+    ["saved startup inputs", startupContextProbe(), "green"],
+    ["missing startup inputs", startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }), "yellow"],
+  ] as const)("a seat added after a pre-roster snapshot, with %s, reads left as it is", (_label, lateContext, startupStatus) => {
+    const late = claudeNode({ nodeId: "node-2", logicalId: "dev.late", canonicalSessionName: "dev-late@test-rig",
+      sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null, restorePolicy: "relaunch_fresh" });
+    const result = new RestoreCheckService(mockDeps({
+      getNodeInventory: () => [claudeNode(), late],
+      getStartupContext: (nodeId: string) => nodeId === "node-2" ? lateContext : startupContextProbe(),
+      getRestoreInputs: (rigId: string) => ({
+        snapshot: { id: "snap-1", kind: "full", data: { rig: { id: rigId, name: "test-rig", createdAt: "", updatedAt: "" },
+          nodes: [{ id: "node-1", logicalId: "dev.impl" }], sessions: [], edges: [], checkpoints: {} } },
+        servicesRecord: null,
+      }) as never,
+    })).check({ noQueue: true, noHooks: true }) as any;
+    const lateChecks = result.checks.filter((entry: { check: string }) => entry.check.startsWith("seat.dev-late@test-rig."));
+    expect(lateChecks.find((entry: { check: string }) => entry.check.endsWith(".readiness"))).toMatchObject({
+      status: "yellow", evidence: expect.stringContaining("Restore leaves this seat as it is: it isn't in the roster this restore uses"),
+    });
+    expect(lateChecks.find((entry: { check: string }) => entry.check.endsWith(".startup-context"))?.status).toBe(startupStatus);
+    expect(result.checks.some((entry: { evidence: string }) => entry.evidence.includes("brings it back"))).toBe(false);
+    expect(result.checks.filter((entry: { status: string }) => entry.status === "red")).toEqual([]);
+    expect(result.verdict).toBe("restorable_with_caveats");
+  });
+
+  // Restore stops a resume-policy seat that had a session but has no resume token before it starts anything, so a saved
+  // startup context doesn't bring it back: it stays red.
+  it("a detached resume seat with no resume token stays red, though its startup context is saved", () => {
+    const result = new RestoreCheckService(mockDeps({
+      getNodeInventory: () => [claudeNode({ sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null })],
+    })).check({ noQueue: true, noHooks: true }) as any;
+    const readiness = result.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness");
+    expect(readiness).toMatchObject({ status: "red", evidence: expect.not.stringContaining("brings it back") });
+    expect(result.verdict).toBe("not_restorable");
+  });
+
   it("preserves independent red and unknown causes alongside a stale selection", () => {
     const overrides = { getDesiredClaudeActivityHooks: () => ({ status: "known" as const, selected: true }) };
+    // A stopped seat restore can't bring back (no saved startup context, no resume token) stays red.
     expect(new RestoreCheckService(mockDeps({ ...overrides, probeQueueStore: () => ({ available: false, evidence: "broken" }),
       getNodeInventory: () => [claudeNode({ sessionStatus: "exited" })],
+      getStartupContext: () => startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }),
     })).check({}).verdict).toBe("not_restorable");
+    // One restore brings back (a fresh-start seat with its saved startup context) is named yellow instead, and doesn't
+    // block the rig on its own.
+    expect(new RestoreCheckService(mockDeps({ ...overrides, probeQueueStore: () => ({ available: false, evidence: "broken" }),
+      getNodeInventory: () => [claudeNode({ sessionStatus: "exited", restorePolicy: "relaunch_fresh" })],
+    })).check({}).verdict).toBe("restorable_with_caveats");
     expect(new RestoreCheckService(mockDeps({ ...overrides, getRestoreInputs: () => { throw new Error("unreadable snapshot"); },
     })).check({}).verdict).toBe("unknown");
   });
@@ -1170,6 +1511,33 @@ describe("RestoreCheckService", () => {
     expect(hook?.status).toBe(kind === "available" ? "green" : "yellow");
     expect(hook?.evidence).toContain("Saved openrig-core plugin channel is selected");
     expect(hook?.remediation).toBe("");
+  });
+
+  // A workspace restored onto another home: the saved selection names the old home's plugin folder. A plugin selected
+  // under the OpenRig home is read in this instance's home, as restore will launch it, so it still counts as selected.
+  it("reads a saved core plugin selected under the OpenRig home in this instance's home, after the home moved", () => {
+    const dir = "/custom-instance/plugins/openrig-core", cwd = "/fixture-project";
+    const files = new Map([
+      [path.join(dir, ".claude-plugin/plugin.json"), JSON.stringify({ name: "openrig-core", hooks: "./hooks/claude.json" })],
+      [path.join(dir, "hooks/claude.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ command: "node activity-relay.cjs" }] }] } })],
+      [path.join(dir, "hooks/scripts/activity-relay.cjs"), "// fixture relay"],
+      [path.join(cwd, ".claude/settings.local.json"), JSON.stringify({})],
+    ]);
+    const service = new RestoreCheckService(mockDeps({
+      getNodeInventory: () => [claudeNode({ cwd })],
+      getStartupContext: () => startupContextProbe({ projectionEntries: [{ category: "plugin", resourcePath: "openrig-home:plugins/openrig-core",
+        absolutePath: "/old-home/.openrig/plugins/openrig-core" }] }),
+      getClaudeActivityHookEvents: () => ["Stop", "PermissionRequest"],
+      exists: f => files.has(f) || f.endsWith("host-infra.json"),
+      readFile: f => {
+        if (files.has(f)) return files.get(f)!;
+        if (f.endsWith("host-infra.json")) return VALID_HOST_INFRA_DECLARATION;
+        throw new Error("missing");
+      },
+    }));
+    const hook = service.check({}).checks.find(c => c.check.endsWith(".hooks"));
+    expect(hook?.status).toBe("green");
+    expect(hook?.evidence).toContain("Saved openrig-core plugin channel is selected");
   });
 
   it("keeps projected activity-resource evidence when a selected core plugin is broken", () => {
@@ -1669,8 +2037,9 @@ describe("RestoreCheckService", () => {
 
     const result = service.check({ noHooks: true }) as any;
 
-    // The stopped-seat red still wins the aggregate; the input unknown stays named.
-    expect(result.readiness.status).toBe("not_ready");
+    // With restore's inputs unreadable, what restore does with the stopped seat is unknown (a caveat), so the unknown
+    // restore input decides the aggregate, and stays named.
+    expect(result.readiness.status).toBe("unknown");
     expect(result.rigs[0].status).toBe("unknown");
     expect(result.recovery).toEqual({
       status: "unknown",

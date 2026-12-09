@@ -1,7 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -9,7 +7,7 @@ import { PodRepository } from "../src/domain/pod-repository.js";
 import { SelfAttachService } from "../src/domain/self-attach-service.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 describe("SelfAttachService", () => {
@@ -25,8 +23,7 @@ describe("SelfAttachService", () => {
   let transcriptStore: TranscriptStore;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     podRepo = new PodRepository(db);
     sessionRegistry = new SessionRegistry(db);
@@ -69,6 +66,19 @@ describe("SelfAttachService", () => {
     expect(sessionRegistry.getBindingForNode(node.id)).toBeNull();
     expect(rigRepo.getRig(rig.id)!.nodes).toHaveLength(1);
     expect(sessionRegistry.getSessionsForRig(rig.id)).toHaveLength(0);
+  });
+
+  // A person's own session joined with rig attach --self never gets the seat's OPENRIG_NODE_ID marker, so rig down releases
+  // that seat and never ends the session.
+  it("never marks a self-attached tmux session as the seat's", async () => {
+    const setSessionEnv = vi.fn(async () => undefined), setSessionOption = vi.fn(async () => ({ ok: true as const }));
+    const service = new SelfAttachService({ db, rigRepo, podRepo, sessionRegistry, eventBus,
+      tmuxAdapter: { startPipePane: startPipePaneSpy, setSessionEnv, setSessionOption } as unknown as TmuxAdapter });
+    const rig = rigRepo.createRig("self-marker");
+    rigRepo.addNode(rig.id, "dev.self", { runtime: "stub" });
+    expect(await service.attachToNode({ rigId: rig.id, logicalId: "dev.self", context: { attachmentType: "tmux", tmuxSession: "person-shell" } }))
+      .toMatchObject({ ok: true, attachmentType: "tmux" });
+    expect(setSessionEnv).not.toHaveBeenCalled();
   });
 
   it("accepts the selected socket and keeps external CLI attachment available", async () => {
@@ -259,7 +269,7 @@ describe("SelfAttachService", () => {
 
   it("attachToNode provisions Claude context collection when self-attaching from tmux", async () => {
     const rig = rigRepo.createRig("rigged-buildout");
-    rigRepo.addNode(rig.id, "dev1.impl2", {
+    const node = rigRepo.addNode(rig.id, "dev1.impl2", {
       runtime: "claude-code",
       cwd: "/Users/example/code/openrig",
     });
@@ -275,6 +285,7 @@ describe("SelfAttachService", () => {
 
     expect(result.ok).toBe(true);
     expect(ensureContextCollectorSpy).toHaveBeenCalledWith({
+      nodeId: node.id,
       cwd: "/Users/example/code/openrig",
       tmuxSession: "dev1-impl2@rigged-buildout",
     });

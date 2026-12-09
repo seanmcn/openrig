@@ -8,10 +8,13 @@ export interface AgentRow {
   needsAttention?: boolean | null;
   arbitratedNeedsInput?: boolean | null;
   needsInputEvidence?: { rung: string; observedAt: string } | null;
+  /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. Absent claims nothing. */
+  conversationUnverified?: { since: string; detail: string } | null;
   /** Stable daemon node identity used by canonical seat-scoped records. */
   nodeId?: string;
   name: string;
   runtime: string;
+  configuredAccount?: string | null;
   /** effective served model; separate from runtime, null when not served */
   model?: string | null;
   /** Configured launch effort: the seat's explicit choice, else the authored value.
@@ -47,6 +50,9 @@ export interface AgentRow {
     eventAt: string | null;
   };
   status: string;
+  /** Why restore keeps this seat down, from the rig-status plan's `kept-down` seat (a drained pool agent, or a seat stopped
+   *  before its first start). Set only on a seat that isn't running, whose status then reads `kept-down`. */
+  keptDown?: string;
   /** lifecycle truth, separate from the displayed activity status */
   live: boolean;
   /** whether the lifecycle restore action is valid */
@@ -88,14 +94,16 @@ export interface RigNode {
 }
 
 export interface HostNode {
-  /** Stable transport key (`local` for this daemon); separate from display identity. */
+  /** Stable registry key (`local` for this daemon); separate from display identity. */
   id?: string;
-  /** Stable host identity used by navigation and command targets. */
+  /** Navigation name. For a transport entry, also its command target. */
   name: string;
   /** Operator-configured name for presentation, never a routing key. */
   displayName?: string;
   /** true/false only when a probe answered; null keeps missing or unknown distinct. */
   reachable: boolean | null;
+  /** Address-less registry entry that can pull its staged queue rows. */
+  pullReceiver?: true;
   rigs: RigNode[];
   /** Roster members outside any terminal (assistants reaching the team over MCP) and their check-in, read from this
    *  daemon only. Absent when not read, or when the read failed. */
@@ -103,6 +111,8 @@ export interface HostNode {
   /** Why the connected assistants couldn't be read (an older daemon, a failed read, an unusable answer); absent when
    *  they were read or not asked for. */
   connectedAssistantsUnavailable?: string;
+  /** This local table's first paint deferred its connected-assistant read. */
+  connectedAssistantsPending?: boolean;
 }
 
 /** A connected assistant's check-in as this daemon reports it. */
@@ -369,8 +379,9 @@ export type HealthCoverage = {
 };
 
 export interface HealthSnapshot {
-  /** loaded means the canonical bounded list read answered, including [] */
-  availability: "loaded" | "unavailable";
+  /** loaded means the canonical bounded list read answered, including []; pending means it hasn't been read yet,
+   *  because Topology's first paint doesn't wait for it */
+  availability: "loaded" | "unavailable" | "pending";
   evaluatedAt: string | null;
   total: number;
   truncated: boolean;
@@ -438,6 +449,8 @@ export interface FleetSnapshot {
   usage?: import("./usage/usage-model.js").UsageRead;
   /** Slice 01 — System → Usage across hosts: the served view across registered hosts. Absent until read. */
   usageHosts?: import("./usage/usage-hosts-model.js").UsageHostsRead;
+  fleetScopes?: import("./scopes/fleet-scopes-model.js").FleetScopesRead;
+  fleetSliceDetail?: import("./scopes/fleet-scopes-model.js").FleetSliceDetailRead | null;
   /** Slice 02 — System → Cost: the served cost view (`rig usage cost`). Absent until read. */
   cost?: import("./cost/cost-read.js").CostRead;
   /** Canonical daemon health records. Absent on old/demo snapshots. */
@@ -459,6 +472,8 @@ export interface FleetSnapshot {
   /** Compatibility coordinate for S11 fixtures; new code prefers recentTransitionsScope. */
   recentTransitionsRig?: string | null;
   hosts: HostNode[];
+  /** ui.topology_remote_seats: an open remote rig page reads that rig's seats through this daemon. */
+  topologyRemoteSeats?: boolean;
   specs: SpecEntry[];
   /** grounded composeNeedsYou union in daemon priority order, VERBATIM (PIN 3) */
   needs: NeedsItem[];
@@ -468,8 +483,8 @@ export interface FleetSnapshot {
    * human-facing set); empty array = the join ran and yielded zero (silence). */
   attention: QueueRead[];
   /** Coverage of the four active queue lists, before filtering by rig/pod/seat.
-   * A cap is possible truncation; it does not prove an omitted row. */
-  queueCoverage?: "complete" | "partial" | "unavailable";
+   * A cap is possible truncation; it does not prove an omitted row. Pending: not read yet (Topology's first paint). */
+  queueCoverage?: "complete" | "partial" | "unavailable" | "pending";
   /** PULSE ⧗ BLOCKED ON AGENTS source — the shipped state=blocked read (ALL
    * blocked qitems); the render filters to NON-human blockedOn. */
   blocked: QueueRead[];
@@ -497,6 +512,9 @@ export interface FleetSnapshot {
   stream: Array<{ tsEmitted: string; sourceSession: string; body: string }>;
   /** named per-read failures (honest partial hydration, never silent) */
   readErrors: string[];
+  /** Topology's first paint: only its own reads (rigs, hosts, seats) answered. Health, attention, the queue lists and
+   *  the other reads are still to come, so what they feed is pending, never empty. */
+  pendingReads?: true;
 }
 
 export type GetSnapshot = () => FleetSnapshot;
@@ -578,6 +596,8 @@ export type Action =
   | { type: "project-source" }
   | { type: "scopes-mission-open"; mission: string }
   | { type: "scopes-open"; mission: string; slice: string }
+  | { type: "fleet-slice-open"; hostId: string; mission: string; slice: string }
+  | { type: "fleet-close" }
   | { type: "scopes-reqs" }
   | { type: "scopes-narrative" }
   /** EXECUTION view: open one derived row's detail page (key = slice:/lane:/park:/basis:/sources); close returns to the overview. */
@@ -595,8 +615,9 @@ export type Action =
   | { type: "act"; act: "open-terminal"; view: string; expectedPlan?: string }
   | { type: "act"; act: "run"; rigId: string; agent: string }
   /** Answer a request on its own row, as the person the Feed served: Steering's Approve, or a choice
-   * (questionId + optionId) or their own words (decision) through mission control's answer. */
-  | { type: "act"; act: "answer"; qitemId: string; verb: "approve" | "answer" | "resolve"; actorSession: string; questionId?: string; optionId?: string; decision?: string }
+   * (questionId + optionId) or their own words (decision) through mission control's answer; or dismiss an open
+   * informational update addressed to them. */
+  | { type: "act"; act: "answer"; qitemId: string; verb: "approve" | "answer" | "resolve" | "dismiss"; actorSession: string; questionId?: string; optionId?: string; decision?: string }
   /** Decide a pairing request directly on this host, as `rig host approve|deny` does, by its approval row. */
   | { type: "act"; act: "pair-decision"; request: string; decision: "approve" | "deny"; code: string; requester: string }
   /** Answer the open request in your own words (the `reply` command); main resolves it to the served answer act. */
@@ -645,6 +666,8 @@ export interface ViewState {
   /** SCOPES view flags: mini-reqs collapsed · narrative panel open. */
   scopesCollapseReqs: boolean;
   scopesNarrative: boolean;
+  /** The fleet Projects pane's open slice: composite identity (origin host + native mission/slice). */
+  fleetSelected: { hostId: string; mission: string; slice: string } | null;
   /** EXECUTION drill: the opened row key (null = the four-group overview). */
   executionOpen: string | null;
   /** REGISTRY I3 — open command palette (null = closed). */
@@ -675,7 +698,7 @@ export interface ViewState {
   lastError: string | null;
 }
 
-export type NavigationFrame = Pick<ViewState, "attentionCategory" | "attentionOpen" | "project" | "terminalView" | "terminalPage" | "file" | "externalUrl" | "section" | "drill" | "filter" | "selection" | "runningOf" | "viewTab" | "contentOffset" | "contentMaxOffset" | "contentTargetCount" | "contentSelection" | "focusedPane" | "scopesMission" | "scopesSelected" | "scopesCollapseReqs" | "scopesNarrative" | "executionOpen" | "expanded" | "timeZoneHelp" | "recentOpen" | "configCategory" | "configKey" | "configFocus">;
+export type NavigationFrame = Pick<ViewState, "attentionCategory" | "attentionOpen" | "project" | "terminalView" | "terminalPage" | "file" | "externalUrl" | "section" | "drill" | "filter" | "selection" | "runningOf" | "viewTab" | "contentOffset" | "contentMaxOffset" | "contentTargetCount" | "contentSelection" | "focusedPane" | "scopesMission" | "scopesSelected" | "scopesCollapseReqs" | "scopesNarrative" | "fleetSelected" | "executionOpen" | "expanded" | "timeZoneHelp" | "recentOpen" | "configCategory" | "configKey" | "configFocus">;
 
 export interface ViewStateStore {
   instanceId: string;

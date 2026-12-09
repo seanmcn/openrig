@@ -1,3 +1,5 @@
+import { hasIssuedAddressShape, isIssuedConversationAddress } from "@openrig/daemon/issued-conversation-address";
+import { openLocalDbReadonly } from "../local-db.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
 import { Command } from "commander";
 import { resolveEffectiveHost } from "../host-selection.js";
@@ -6,10 +8,11 @@ import { getDaemonStatus, getDaemonUrl, fetchSelfHostId, resolveOriginSelfHostId
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, hostDisplayTarget, type HttpHostEntry } from "../host-registry.js";
-import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
+import { runCrossHostCommand, SEND_FROM_ANOTHER_HOST_ENV, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure, emitRemoteHttpFailure } from "../cross-host-cli-helpers.js";
 import { resolveCrossHostTarget } from "../cross-host-target.js";
 import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
+import { readMessageFile, TEXT_FILE_HELP } from "../prose-input.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
 import { COMPOSER_PROMPT_CLASS } from "@openrig/daemon/composer-prompts";
@@ -63,6 +66,11 @@ export interface EnvelopeMeta {
   replyToQitem?: string;
   /** Twin of pane-envelope's field (#2895 (a)): false ⇒ the reply line names no `rig send`. ABSENT or true ⇒ today's hint. */
   senderReachable?: boolean;
+  /** Twin of pane-envelope's field (#3268): false ⇒ an @external sender the queue would refuse gets no reply command. */
+  senderRegistered?: boolean;
+  /** True when the existing issued-return-route lookup records this sender as a person's conversation.
+   *  Absent means unknown: keep the existing reply line rather than infer from the address's spelling. */
+  senderIssuedConversation?: boolean;
 }
 
 /** The To-line projection + anti-storm scale (header-alone distinguishability). */
@@ -81,6 +89,18 @@ export function renderShortStamp(stampISO: string): string {
 /** The address OpenRig records an answer typed at this machine under (the daemon's UNATTRIBUTED_ACTOR). It names nobody,
  *  and a row there asks no one (it waits on Steering and in the Feed, and OpenRig reports it as undeliverable), so a reply hint never points at it. */
 const UNATTRIBUTED_PERSON = "human@host";
+
+/** Read the sender's origin store before adding a forwarding host suffix. Unknown keeps the existing hint. The database is
+ *  opened only for a sender with an issued address's shape, alone or carried from another host, which a seat never has. An
+ *  issued route a queue transfer mapped to another name isn't recognized, so that sender gets the ordinary reply hint. */
+export function isIssuedConversationSender(sender: string | undefined): boolean {
+  if (!sender || !hasIssuedAddressShape(sender)) return false;
+  try {
+    const db = openLocalDbReadonly();
+    try { return isIssuedConversationAddress(db, sender); }
+    finally { db.close(); }
+  } catch { return false; }
+}
 
 export function wrapSendBody(
   sender: string | undefined,
@@ -111,11 +131,17 @@ export function wrapSendBody(
     header.push(`Sent: ${renderShortStamp(meta.stampISO)}${genSuffix}`);
   }
   const reply = senderLabel.endsWith("@external")
-    ? `↩ Reply if needed: rig queue create --destination ${senderLabel}${meta?.replyToQitem ? ` --human-intent update --reply-to ${meta.replyToQitem}` : ""} --summary "<one line>" --body "..." --verify`
+    ? meta?.senderRegistered === false
+      ? `↩ No reply route: ${senderLabel} isn't a registered person (rig gateway human list lists who's registered).`
+      : meta?.replyToQitem
+        ? `↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, saying which message it follows): rig queue create --destination ${senderLabel} --human-intent update --reply-to ${meta.replyToQitem} --summary "<one line>" --body "..." --verify`
+        : `↩ Reply if needed: rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`
+    : meta?.senderIssuedConversation === true
+      ? `↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`
     : personAddress === UNATTRIBUTED_PERSON
       ? `↩ ${senderLabel} names no person: a reply there asks no one. It waits on Steering and in the Feed, and OpenRig reports it as undeliverable. To ask the person back, use their registered address (rig gateway human list lists who's registered).`
     : isHumanSeatSessionRef(personAddress)
-      ? `↩ Reply if needed: rig queue create --destination ${senderLabel} --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`
+      ? `↩ Reply if needed (to ask them to decide instead: --human-intent decision): rig queue create --destination ${senderLabel} --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`
       : meta?.senderReachable === false
         ? `↩ No reply by rig send: ${senderLabel} has no session.`
         : `↩ Reply: rig send ${senderLabel} "..."`;
@@ -174,7 +200,7 @@ export function refuseEmptyMessage(body: string, verb: "send" | "broadcast", jso
   if (explicitInteraction ? body.length > 0 : body.trim().length > 0) return false;
   const fact = `rig ${verb}: message is empty or whitespace-only.`;
   const consequence = "The message transport did not run and nothing was delivered.";
-  const action = "Check whether shell backtick or $() substitution collapsed the argument, or whether a --body-file/stdin source resolved to 0 bytes; provide non-empty content.";
+  const action = "Check whether shell backtick or $() substitution collapsed the argument (pass the message with --text-file <path|-> so the shell never parses it), or whether a --text-file or stdin source resolved to 0 bytes; provide non-empty content.";
   if (json) {
     console.log(JSON.stringify({ ok: false, error: { fact, consequence, action } }));
   } else {
@@ -248,7 +274,8 @@ export function sendCommand(depsOverride?: SendDeps): Command {
     // targeting flag (`rig send --pod x "text"`). Disambiguated in the action: with a
     // targeting flag the FIRST positional IS the message; without one it's `<session> <text>`.
     .argument("[session]", "Target session name for a single-seat send (e.g. dev-impl@my-rig)")
-    .argument("[text]", "Message text to send")
+    .argument("[text]", "Message text to send (or --text-file)")
+    .option("--text-file <path>", TEXT_FILE_HELP)
     .option("--to <sessions>", "Multi-recipient: comma-list or repeated (--to a,b or --to a --to b)", collectSessions, [] as string[])
     .option("--pod <name>", "Send to every seat in a pod (fan-out, per-recipient results)")
     .option("--rig <name>", "Send to every seat in a rig (fan-out, per-recipient results)")
@@ -289,9 +316,21 @@ rig gateway human list gets a reply route):
 or join this shell to a seat so its sends carry the seat's name
 (rig attach --help covers adding the shell as a new member):
   eval "$(rig attach --self --rig <rigId> --node <logicalId> --print-env)"
+A message creates no task and no return route. To hand a seat work from your own
+conversation, so its questions come back to it, create a queue task instead:
+  rig queue create --destination <seat> --return-route auto --summary "<the goal in a sentence>" --body-file <file>
+A task created on another host (--host) doesn't bring the seat's questions back here.
 
 The two-step send pattern (paste text, wait, submit Enter) is handled
-automatically. By default a send is REFUSED only on POSITIVE evidence the target
+automatically. A typed message to a Claude Code seat counts as sent when Claude
+reports taking it (for a seat whose hooks don't report, when its input box no
+longer shows the message). A Codex seat needs a recognized empty input box;
+an unreadable or changed box remains unconfirmed. If OpenRig's own text is still in the box, it
+presses Enter again, at most twice, and --verify's check can send one more
+guarded Enter. When OpenRig can't confirm, a send reads "Typed
+into <seat>, unconfirmed: …" instead of "Sent to <seat>"; a plain send still
+exits 0. Look with rig capture before any resend. By default a send is
+REFUSED only on POSITIVE evidence the target
 is at an interactive prompt or permission block (so a message can never
 select/approve another agent's prompt). When the target's activity CANNOT be
 determined (unknown / missing / stale telemetry) the send PROCEEDS with an
@@ -335,6 +374,8 @@ implies --raw and is audit-logged. The answer is typed as keystrokes: letters ma
 be menu shortcuts, and CR/ESC act as keys. An Enter is added when the complete
 answer is visibly staged in a recognized text input, and, away from a recognized
 prompt or menu, when the input box can't be found or read (the result says so).
+At a native OMP menu, send a single Up or Down arrow escape sequence per call.
+OpenRig sends that named key once. Inspect the highlighted choice in the terminal.
 Combining --verify with
 --dangerously-interact never adds an automatic submit retry, even when the daemon
 did not detect a prompt or did not report its disposition. Unknown consumption
@@ -360,7 +401,7 @@ result and verify verdict are the REMOTE's, verbatim. A target of the form
 agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
 (explicit --host > target sugar > persisted selection; a conflict between
 --host and the sugar is an error).`)
-    .action(async (session: string | undefined, text: string | undefined, opts: { to?: string[]; pod?: string; rig?: string; verify?: boolean; force?: boolean; waitForIdle?: string; raw?: boolean; dangerouslyInteract?: boolean; typeWithoutChecking?: boolean; reason?: string; urgent?: boolean; host?: string; from?: string; context?: string; json?: boolean }) => {
+    .action(async (session: string | undefined, text: string | undefined, opts: { textFile?: string; to?: string[]; pod?: string; rig?: string; verify?: boolean; force?: boolean; waitForIdle?: string; raw?: boolean; dangerouslyInteract?: boolean; typeWithoutChecking?: boolean; reason?: string; urgent?: boolean; host?: string; from?: string; context?: string; json?: boolean }) => {
       // OPR.0.4.6.MH1 FR-2: selected-host routing — explicit --host wins;
       // else the persisted selection feeds the SHIPPED --host path; no
       // selection = today exactly. OPR.0.4.6.MH4 §4: the raw flag is kept
@@ -405,6 +446,13 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
         return;
       }
       const isFanOut = fanModes.length === 1;
+      // A message from a file or stdin takes the text argument's place (the first positional with --to/--pod/--rig),
+      // so the shell never parses it.
+      if (opts.textFile !== undefined) {
+        const fileText = await readMessageFile(opts.textFile, isFanOut ? session : text, undefined, Boolean(opts.json));
+        if (fileText === undefined) return;
+        if (isFanOut) session = fileText; else text = fileText;
+      }
 
       // --context is single-seat LOCAL in v1. Reject fan-out here; the
       // cross-host check follows target resolution so a self-qualified target
@@ -457,7 +505,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       // --- Single-seat path (byte-identical to pre-0.4.3.30) ---
       // Atom 6b: --context supplies the payload, so <text> is optional with it.
       if (session === undefined || (text === undefined && !opts.context)) {
-        console.error("Usage: rig send <session> <text>  (or rig send <session> --context <ref>, or --to/--pod/--rig <message> for fan-out)");
+        console.error("Usage: rig send <session> <text>  (or rig send <session> --text-file <path|->, rig send <session> --context <ref>, or --to/--pod/--rig <message> for fan-out)");
         process.exitCode = 1;
         return;
       }
@@ -537,13 +585,15 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       if (refuseEmptyMessage(payload, "send", Boolean(opts.json), Boolean(opts.dangerouslyInteract))) return;
       // Send/broadcast header (ruling 03c35295): a directed `rig send` is a DM — stamp it at send-time
       // (Sent: MM-DD HH:MMZ) so transcripts are timestamped; the To line stays the single recipient.
-      const outboundText = raw ? payload : wrapSendBody(senderSession, session, payload, { stampISO: new Date().toISOString() });
+      const outboundText = raw ? payload : wrapSendBody(senderSession, session, payload, { stampISO: new Date().toISOString(), senderIssuedConversation: isIssuedConversationSender(senderSession) });
       let res: { status: number; data: Record<string, unknown> };
       try {
         res = await client.post<Record<string, unknown>>("/api/transport/send", {
           session, text: outboundText, exactText: raw ? undefined : payload, verify: opts.verify, force: opts.force, waitForIdleMs,
           dangerouslyInteract: opts.dangerouslyInteract, typeWithoutChecking: opts.typeWithoutChecking, reason: opts.reason, actorSession: senderSession ?? null,
           ...(opts.urgent ? { urgent: true } : {}),
+          // Run by `rig send --host` over SSH for a caller on another host, which reads this receipt there.
+          ...(process.env[SEND_FROM_ANOTHER_HOST_ENV] === "1" ? { fromAnotherHost: true } : {}),
         }, transportRequestOptions(waitForIdleMs));
       } catch (err) {
         if (err instanceof DaemonConnectionError) {
@@ -558,13 +608,23 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
         throw err;
       }
 
-      // Context beside the send's own result: the seat was in a managed compaction or restore when it ran.
-      const compactionNotice = (res.data["managedCompaction"] as { notice?: unknown } | undefined)?.notice;
-      const printCompactionNotice = (write: (line: string) => void) => { if (typeof compactionNotice === "string") write(`Notice: ${compactionNotice}`); };
+      // Context beside the send's own result: the seat was in a managed compaction or restore when it ran, at its usage
+      // limit, or had an unsettled permission or elicitation request.
+      const notices = [res.data["managedCompaction"], res.data["usageLimit"], res.data["inputRequest"]]
+        .map(context => (context as { notice?: unknown } | undefined)?.notice).filter((notice): notice is string => typeof notice === "string");
+      const printContextNotices = (write: (line: string) => void) => { for (const notice of notices) write(`Notice: ${notice}`); };
+      if (!opts.json) printDestinationStatus(res.data, console.error);
       if (res.data["outcome"] === "retained") {
         console.log(opts.json ? JSON.stringify(res.data) : `Retained, not delivered to ${session}. ${String(res.data["warning"] ?? "")}`);
-        if (!opts.json) printCompactionNotice(console.log);
+        if (!opts.json) printContextNotices(console.log);
         return;
+      }
+
+      if (printRecordedSend(res.data, session, Boolean(opts.json), Boolean(opts.verify))) return;
+      if (printNativeSend(res.data, session, Boolean(opts.json), Boolean(opts.verify))) {
+        if (!opts.json) printContextNotices(console.log);
+        if (res.status >= 400) process.exitCode = 1;
+        return; // Native custody never invokes the terminal-pane verifier or its remedial Enter.
       }
 
       // S3 wave-1 fix (r2 F2): effect classification runs BEFORE any output
@@ -594,7 +654,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       if (res.status >= 400) {
         const error = res.data["error"] as string | undefined;
         console.error(error ?? `Send failed (HTTP ${res.status})`);
-        printCompactionNotice(console.error);
+        printContextNotices(console.error);
         // MH-4 §4 loud-failure hint: the target was 3-part-shaped but its
         // suffix matched no registered host — name the near-miss.
         if (crossHostHint) console.error(`hint: ${crossHostHint}`);
@@ -602,9 +662,10 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
         return;
       }
 
-      console.log(`Sent to ${session}`);
+      // #14: a typed message the daemon couldn't confirm the agent took says so first; the advisory below says why.
+      console.log(submissionReceipt(session, res.data["submission"]));
       if (res.data["envelopeOmitted"]) console.log(exactTextNote(session));
-      printCompactionNotice(console.log);
+      printContextNotices(console.log);
       // OPR.0.4.3.28 correction — an `unknown`-telemetry send now PROCEEDS with a non-blocking
       // advisory (was a fail-closed refusal). Surface it on the human output, not only in --json.
       const advisory = res.data["warning"] as string | undefined;
@@ -853,9 +914,9 @@ async function runCrossHostSend(
     return;
   }
 
-  // Reconstruct argv for the remote `rig send` invocation. Order is positional
-  // first so the remote Commander parses it the same way local does.
-  const argv: string[] = ["rig", "send", session, text];
+  // Reconstruct argv for the remote `rig send` invocation: every option first, then `--` and the two positionals, so a
+  // message that starts with `--` (a --text-file message can) reaches the remote as the message, never as an option.
+  const argv: string[] = ["rig", "send"];
   if (opts.verify) argv.push("--verify");
   if (opts.force) argv.push("--force");
   if (opts.waitForIdle !== undefined) argv.push("--wait-for-idle", opts.waitForIdle);
@@ -884,12 +945,14 @@ async function runCrossHostSend(
       : originSender;
   if (originTriple) argv.push("--from", originTriple);
   if (opts.json) argv.push("--json");
+  argv.push("--", session, text);
 
   // A2 (P23): ADDITIVELY set OPENRIG_SESSION_NAME=<origin triple> on the remote command line so the
   // remote's rig derives the ORIGIN identity from its env (the shipped derivation path), not its own
   // seat. --from STAYS on argv above (a pre-I4 remote still reads origin from it; the argv removal is a
   // separate P23-D1-gated increment). Same triple for both, composed once above.
-  const result = await runner(host, argv, originTriple ? { originTriple } : {});
+  // The remote `rig send` tells its daemon the caller is on this host, where its receipt is printed.
+  const result = await runner(host, argv, { ...(originTriple ? { originTriple } : {}), fromAnotherHost: true });
 
   if (opts.json) {
     console.log(JSON.stringify({
@@ -913,11 +976,12 @@ async function runCrossHostSend(
  * OPR.0.4.6.MH4 C1 — cross-host send over http, CLI-DIRECT to the remote
  * daemon's shipped POST /api/transport/send (zero daemon-side changes).
  * Wrap parity BY CONSTRUCTION: the body is built exactly as the LOCAL path
- * builds it (same wrapSendBody call, same fields), so the remote daemon
- * receives what its own local CLI would post. `actorSession` is the local
- * sender verbatim — honest provenance; unknown on the remote it degrades to
- * the shipped non-blocking advisory, never a refusal. `--verify` prints the
- * REMOTE route's verified/outcome verbatim (remote-authoritative, never
+ * builds it (same wrapSendBody call, same fields, plus `fromAnotherHost`),
+ * so the remote daemon receives what its own local CLI would post.
+ * `actorSession` is the local sender verbatim — honest provenance; unknown
+ * on the remote it degrades to the shipped non-blocking advisory, never a
+ * refusal. `--verify` prints the REMOTE route's verified/outcome verbatim
+ * (remote-authoritative, never
  * locally synthesized). Deadline: SEND_RESPONSE_TIMEOUT_MS, plus waitForIdleMs
  * when --wait-for-idle. A send that may have arrived reads as unconfirmed.
  *
@@ -929,6 +993,13 @@ async function runCrossHostSend(
  * DIFFERENT terminal bearer surfaces as the structured permission-gate step
  * (never a hang, never silent). Remedy documented in cli-reference.md.
  */
+/** The remote seat's usage-limit notice, as a local send prints it: its agent isn't expected to read the text before
+ *  the stated reset. */
+function printRemoteUsageLimit(data: Record<string, unknown>, write: (line: string) => void): void {
+  const notice = (data["usageLimit"] as { notice?: unknown } | undefined)?.notice;
+  if (typeof notice === "string") write(`Notice: ${notice}`);
+}
+
 async function runHttpHostSend(
   host: HttpHostEntry,
   session: string,
@@ -950,12 +1021,14 @@ async function runHttpHostSend(
       ? `${senderSession}@${selfHostId}`
       : senderSession;
   const raw = Boolean(opts.raw || opts.dangerouslyInteract);
-  const outboundText = raw ? text : wrapSendBody(originSender, session, text, { stampISO: new Date().toISOString() });
+  const outboundText = raw ? text : wrapSendBody(originSender, session, text, { stampISO: new Date().toISOString(), senderIssuedConversation: isIssuedConversationSender(senderSession) });
 
   const result = await runRemoteHttpOp(host.id, "POST", "/api/transport/send", {
     session, text: outboundText, exactText: raw ? undefined : text, verify: opts.verify, force: opts.force, waitForIdleMs,
     dangerouslyInteract: opts.dangerouslyInteract, typeWithoutChecking: opts.typeWithoutChecking, reason: opts.reason, actorSession: senderSession ?? null,
     ...(opts.urgent ? { urgent: true } : {}),
+    // The caller's conversation is on this host, not the remote's: an unsigned send's receipt there offers no queue create.
+    fromAnotherHost: true,
   }, deps, { timeoutMs: (waitForIdleMs ?? 0) + SEND_RESPONSE_TIMEOUT_MS });
 
   // A send that may have reached the remote is unconfirmed, not unreachable: it may have been delivered, and a
@@ -967,38 +1040,52 @@ async function runHttpHostSend(
     action: `Check the target before any resend: rig capture ${session} --host ${host.id}. ${UNCONFIRMED_SEND_GUIDANCE}`,
   };
 
+  const remoteData = (result.data ?? {}) as Record<string, unknown>;
+  const native = remoteData["runnerReceipt"] as NativeSendReceipt | undefined;
+  if (native && (nativeEffectUnknown(native) || native.stage === "rejected")) process.exitCode = 1;
   if (opts.json) {
     console.log(JSON.stringify({
       cross_host: { host: host.id, target: hostDisplayTarget(host), transport: "http" },
-      result: shown,
+      result: native ? { ...shown, data: { ...remoteData, verified: false } } : shown,
       ...(unconfirmed ? { error: { fact: result.error, ...unconfirmedGuidance } } : {}),
       // S3 wave-1 fix (r2 F2): the origin host cannot run the pane-effect
       // check on a remote seat — say so, never imply effect verification.
       ...(opts.verify ? { effectCheck: { checked: false, why: "cross-host http — the pane-effect check does not run cross-host" } } : {}),
       ...(!result.ok && hint ? { hint } : {}),
     }));
-    if (!result.ok) process.exitCode = 1;
+    if (!result.ok || (opts.verify && (result.data as Record<string, unknown> | undefined)?.["outcome"] === "recorded")) process.exitCode = 1;
     return;
   }
 
   printExistingInput((result.data as Record<string, unknown> | undefined)?.["existingInput"], console.error);
+  printDestinationStatus((result.data ?? {}) as Record<string, unknown>, console.error);
+  if (native) {
+    console.log(`[via host=${host.id} (${hostDisplayTarget(host)})]`);
+    printNativeSend(remoteData, session, false, Boolean(opts.verify));
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
   if (!result.ok) {
     emitRemoteHttpFailure(host.id, hostDisplayTarget(host), shown, false, hint);
     if (unconfirmed) {
       console.error(`  ${unconfirmedGuidance.consequence}`);
       console.error(`  ${unconfirmedGuidance.action}`);
     }
+    // A failed or uncertain send whose text may have reached the input carries the record too, as a local failure prints it.
+    printRemoteUsageLimit(remoteData, console.error);
     return;
   }
 
   console.log(`[via host=${host.id} (${hostDisplayTarget(host)})]`);
   const data = (result.data ?? {}) as Record<string, unknown>;
+  if (printRecordedSend(data, session, false, Boolean(opts.verify))) return;
   if (data["outcome"] === "retained") {
     console.log(`Retained for ${session}; not delivered. ${data["warning"] ?? ""}`);
     return;
   }
-  console.log(`Sent to ${session}`);
+  console.log(submissionReceipt(session, data["submission"]));
   if (data["envelopeOmitted"]) console.log(exactTextNote(session));
+  printRemoteUsageLimit(data, console.log);
   const advisory = data["warning"] as string | undefined;
   if (advisory) {
     console.log(`Advisory: ${advisory}`);
@@ -1020,6 +1107,39 @@ async function runHttpHostSend(
   }
 }
 
+function printDestinationStatus(data: Record<string, unknown>, print: (line: string) => void): void {
+  const status = data["destinationStatus"] as { message?: unknown } | undefined;
+  if (typeof status?.message === "string") print(`Destination status: ${status.message}`);
+}
+
+interface NativeSendReceipt {
+  requestId?: string; stage?: string; reconciliation?: string; erasedAt?: string; result?: { submissionUnknown?: boolean };
+}
+
+function nativeEffectUnknown(receipt: NativeSendReceipt): boolean {
+  return !!(receipt.reconciliation || receipt.erasedAt || receipt.result?.submissionUnknown);
+}
+
+function printNativeSend(data: Record<string, unknown>, session: string, json: boolean, verify: boolean): boolean {
+  const receipt = data["runnerReceipt"] as NativeSendReceipt | undefined;
+  if (!receipt) return false;
+  const unknown = nativeEffectUnknown(receipt);
+  if (json) console.log(JSON.stringify({ ...data, verified: false }));
+  else {
+    console.log(`Native input receipt for ${session}: ${unknown ? "effect unknown" : receipt.stage ?? "unavailable"}; request ${receipt.requestId ?? "unknown"}`);
+    if (verify) console.log("Verified: no (native receipt)");
+  }
+  if (unknown || receipt.stage === "rejected") process.exitCode = 1;
+  return true;
+}
+
+function printRecordedSend(data: Record<string, unknown>, session: string, json: boolean, verify: boolean): boolean {
+  if (data["outcome"] !== "recorded") return false;
+  console.log(json ? JSON.stringify(data) : `Recorded, not delivered to ${session}. ${String(data["warning"] ?? "")}`);
+  if (verify) process.exitCode = 1;
+  return true;
+}
+
 /** Print transient caller evidence only. JSON escaping prevents pane control bytes from acting on this terminal. */
 function printExistingInput(raw: unknown, print: (line: string) => void): void {
   if (!raw || typeof raw !== "object") return;
@@ -1031,6 +1151,11 @@ function printExistingInput(raw: unknown, print: (line: string) => void): void {
   if (input.suggestionRows?.length) print(`Suggestion rows (display only): ${JSON.stringify(input.suggestionRows)}`);
   if (input.cursor) print(`Cursor and dimensions: ${JSON.stringify(input.cursor)}`);
   if (!input.fullContentsVisible) print(`Full contents unavailable${input.reason ? ` (${input.reason})` : ""}; not evidence of empty input.`);
+}
+
+function submissionReceipt(session: string, submission: unknown, confirmed = `Sent to ${session}`): string {
+  return submission === "unconfirmed"
+    ? `Typed into ${session}, unconfirmed: OpenRig couldn't confirm the agent took it.` : confirmed;
 }
 
 // OPR.0.4.3.30 — fan-out send (`--to` / `--pod` / `--rig`). Reuses the DAEMON's broadcast
@@ -1111,7 +1236,7 @@ async function runFanOutSend(params: {
   let effects: Array<{ sessionName: string; effect: EffectCheck }> | undefined;
   if (opts.verify && res.status < 400) {
     effects = [];
-    const okRecipients = ((res.data["results"] as Array<{ sessionName: string; ok: boolean; outcome?: string; promptInteraction?: unknown }> | undefined) ?? []).filter((r) => r.ok && r.outcome !== "retained" && r.sessionName);
+    const okRecipients = ((res.data["results"] as Array<{ sessionName: string; ok: boolean; outcome?: string; runnerReceipt?: NativeSendReceipt; promptInteraction?: unknown }> | undefined) ?? []).filter((r) => r.ok && r.outcome !== "retained" && !r.runnerReceipt && r.sessionName);
     for (const r of okRecipients) {
       effects.push({ sessionName: r.sessionName, effect: await classifyDeliveryEffect(client, r.sessionName, stagedIdentityFor(message, message), undefined, r.promptInteraction, opts.dangerouslyInteract) });
     }
@@ -1123,7 +1248,7 @@ async function runFanOutSend(params: {
   if (opts.json) {
     // Round-2 F1: ONE verdict per recipient — a staged-unresolved recipient's
     // row is not a delivery claim in any encoding.
-    const rawResults = (res.data["results"] as Array<{ sessionName: string; ok: boolean; outcome?: string }> | undefined) ?? [];
+    const rawResults = (res.data["results"] as Array<{ sessionName: string; ok: boolean; outcome?: string; sent?: boolean; runnerReceipt?: NativeSendReceipt }> | undefined) ?? [];
     const encodedResults = rawResults.map((r) =>
       effectUnresolved(effectBySeat.get(r.sessionName))
         ? { ...r, ok: false, verified: false, outcome: effectSubmissionUnconfirmed(effectBySeat.get(r.sessionName)) ? "submission-unconfirmed" : "staged-not-consumed", error: effectSubmissionUnconfirmed(effectBySeat.get(r.sessionName)) ? "delivery unconfirmed; inspect the recipient after the guarded submit attempt" : "staged, not consumed (pane effect); the one guarded submit did not clear it" }
@@ -1132,11 +1257,11 @@ async function runFanOutSend(params: {
     // Round-3 (r2 row 00fb3a68): the machine-readable AGGREGATE derives from
     // the classified encoded outcomes, never the raw transport counts — a
     // staged-unresolved recipient is not sent/delivered in any field.
-    const encodedSent = encodedResults.filter((r) => r.ok && r.outcome !== "retained").length;
+    const encodedSent = encodedResults.filter((r) => r.ok && (r.runnerReceipt ? r.sent === true : r.outcome !== "retained")).length;
     console.log(JSON.stringify(effects
       ? { ...res.data, results: encodedResults, sent: encodedSent, failed: encodedResults.filter(r => !r.ok).length, retained: encodedResults.filter(r => r.outcome === "retained").length, effectChecks: effects }
       : res.data));
-    if (res.status >= 400 || rawResults.some((r) => !r.ok)) process.exitCode = 1;
+    if (res.status >= 400 || (res.data["indeterminateNative"] as number) > 0 || rawResults.some((r) => !r.ok || r.runnerReceipt && nativeEffectUnknown(r.runnerReceipt))) process.exitCode = 1;
     if (unresolvedCount > 0) process.exitCode = 1;
     return;
   }
@@ -1149,19 +1274,23 @@ async function runFanOutSend(params: {
   }
 
   const data = res.data;
-  const results = (data["results"] as Array<{ sessionName: string; ok: boolean; error?: string; outcome?: string; envelopeOmitted?: boolean; managedCompaction?: { notice?: unknown }; existingInput?: unknown; warning?: string }>) ?? [];
+  const results = (data["results"] as Array<{ sessionName: string; ok: boolean; error?: string; submission?: string; outcome?: string; runnerReceipt?: NativeSendReceipt; envelopeOmitted?: boolean; managedCompaction?: { notice?: unknown }; usageLimit?: { notice?: unknown }; inputRequest?: { notice?: unknown }; existingInput?: unknown; warning?: string }>) ?? [];
   // Context beside a recipient's own result: its own advisory (such as unreadable input), and whether
   // it was in a managed compaction or restore when the send ran.
   const printNotice = (r: (typeof results)[number]) => {
     if (r.warning) console.log(`${r.sessionName}: Advisory: ${r.warning}`);
     if (typeof r.managedCompaction?.notice === "string") console.log(`Notice: ${r.managedCompaction.notice}`);
+    if (typeof r.usageLimit?.notice === "string") console.log(`Notice: ${r.usageLimit.notice}`);
+    if (typeof r.inputRequest?.notice === "string") console.log(`Notice: ${r.inputRequest.notice}`);
   };
   // Round-2 F1 (desk-binding): ONE verdict line per recipient. A
   // staged-unresolved recipient gets its staged verdict INSTEAD of "sent" —
   // the false delivery claim is suppressed entirely, not qualified.
+  let typedUnconfirmedCount = 0;
   for (const r of results) {
     printExistingInput(r.existingInput, line => console.error(`${r.sessionName}: ${line}`));
     if (r.outcome === "retained") { console.log(`${r.sessionName}: retained, not delivered; inspect with rig seat held-messages`); printNotice(r); continue; }
+    if (printNativeSend(r as unknown as Record<string, unknown>, r.sessionName, false, Boolean(opts.verify))) { printNotice(r); continue; }
     if (!r.ok) {
       console.log(`${r.sessionName}: FAILED — ${r.error ?? "unknown error"}`);
       printNotice(r);
@@ -1176,16 +1305,18 @@ async function runFanOutSend(params: {
       } else {
         console.log(`${r.sessionName}: staged, not consumed — ${effectHumanLines(ec, r.sessionName).slice(-1)[0]}`);
       }
-    } else if (ec && !ec.checked) {
-      console.log(`${r.sessionName}: sent (effect UNCHECKED: ${ec.why} — transport verdict only)`);
     } else {
-      console.log(`${r.sessionName}: sent${r.envelopeOmitted ? " as exact text, without the From/To envelope (terminal seat)" : ""}`);
+      const detail = ec && !ec.checked ? ` (effect UNCHECKED: ${ec.why} — transport verdict only)` : "";
+      console.log(submissionReceipt(r.sessionName, r.submission, `${r.sessionName}: sent`) + detail);
+      if (r.envelopeOmitted) console.log(exactTextNote(r.sessionName));
+      if (r.submission === "unconfirmed") typedUnconfirmedCount++;
     }
     printNotice(r);
   }
-  // The delivered count never includes a staged-unresolved recipient.
-  const deliveredCount = Math.max(0, ((data["sent"] as number) ?? 0) - unresolvedCount);
-  console.log(`${deliveredCount}/${data["total"]} delivered${unresolvedCount - unconfirmedCount > 0 ? `, ${unresolvedCount - unconfirmedCount} staged-not-consumed` : ""}${unconfirmedCount > 0 ? `, ${unconfirmedCount} submission-unconfirmed` : ""}${heldSuffix(results)}`);
+  // Neither a staged-unresolved recipient nor an unconfirmed typed submission is confirmed delivery.
+  const deliveredCount = Math.max(0, ((data["sent"] as number) ?? 0) - unresolvedCount - typedUnconfirmedCount);
+  const reportedUnconfirmedCount = unconfirmedCount + typedUnconfirmedCount;
+  console.log(`${deliveredCount}/${data["total"]} delivered${unresolvedCount - unconfirmedCount > 0 ? `, ${unresolvedCount - unconfirmedCount} staged-not-consumed` : ""}${reportedUnconfirmedCount > 0 ? `, ${reportedUnconfirmedCount} submission-unconfirmed` : ""}${heldSuffix(results)}${data["pendingNative"] ? `; ${data["pendingNative"]} native pending` : ""}${data["indeterminateNative"] ? `; ${data["indeterminateNative"]} native effect unknown` : ""}`);
   // S2 (OPR.0.5.4.3): surface additive advisories (e.g. the unknown-sender
   // sign-it notice) — an env-less operator must see it, not "sent" lines alone.
   const fanoutAdvisory = data["warning"] as string | undefined;
@@ -1193,7 +1324,7 @@ async function runFanOutSend(params: {
     console.log(`Advisory: ${fanoutAdvisory}`);
   }
   if (unresolvedCount > 0) process.exitCode = 1;
-  if ((data["failed"] as number) > 0 || results.some((r) => !r.ok)) {
+  if ((data["failed"] as number) > 0 || (data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok)) {
     process.exitCode = 1;
   }
 }

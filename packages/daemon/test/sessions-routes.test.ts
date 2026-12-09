@@ -4,7 +4,7 @@ import { CmuxAdapter } from "../src/adapters/cmux.js";
 import type { CmuxTransportFactory } from "../src/adapters/cmux.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
-import { createFullTestDb, createTestApp, mockTmuxAdapter } from "./helpers/test-app.js";
+import { createFullTestDb, createTestApp, mockTmuxAdapter, mockNativeRuntime } from "./helpers/test-app.js";
 
 function unavailableCmux() {
   const factory: CmuxTransportFactory = async () => {
@@ -255,6 +255,19 @@ describe("Session routes", () => {
     expect(res.status).toBe(409);
   });
 
+  it.each([["process_limits_unverified", true, 409], ["process_limits_unsupported", false, 422], ["process_limits_setup", false, 422],
+    ["process_limits_invalid", false, 422]] as const)("#3253: POST .../launch refused with %s -> %s", async (code, retryable, status) => {
+    const tmux = mockTmuxAdapter();
+    const problem = { kind: code.slice("process_limits_".length), reason: "fixture" };
+    vi.spyOn(tmux, "createSession").mockResolvedValue({ ok: false, code, message: "not started", retryable, processLimits: problem } as never);
+    const { app, rigRepo } = createTestApp(db, { tmux });
+    const rig = rigRepo.createRig("r01");
+    rigRepo.addNode(rig.id, "dev1-impl", { role: "worker" });
+    const res = await app.request(`/api/rigs/${rig.id}/nodes/dev1-impl/launch`, { method: "POST" });
+    expect(res.status).toBe(status);
+    expect(await res.json()).toMatchObject({ ok: false, code, retryable, processLimits: problem });
+  });
+
   it("POST .../launch nonexistent node -> 404", async () => {
     const { app, rigRepo } = createTestApp(db);
     const rig = rigRepo.createRig("r01");
@@ -306,20 +319,14 @@ describe("Session routes", () => {
   // OPR.0.4.3.28 correction — INVERT fail-closed-on-unknown. A failed tmux liveness probe is
   // NOT positive evidence of a live seat, so the launch route no longer hard-503s; it PROCEEDS
   // to launch and surfaces a non-blocking liveness_probe_unknown warning (verify-no-squat).
-  it("POST .../launch does NOT 503 on tmux-probe-fail — launches with a liveness warning (OPR.0.4.3.28 inversion)", async () => {
-    const tmuxMock = {
-      createSession: vi.fn(async () => true),
-      hasSession: vi.fn(async () => { throw new Error("tmux unavailable"); }),
-      sendKeys: vi.fn(async () => {}),
-      capturePaneContent: vi.fn(async () => ""),
-      getPaneCommand: vi.fn(async () => null),
-      getSessionStatus: vi.fn(async () => null),
-      waitForReady: vi.fn(async () => true),
-      listSessions: vi.fn(async () => []),
-      startPipePane: vi.fn(async () => true),
-      killSession: vi.fn(async () => {}),
-    };
-    const { app, rigRepo, sessionRegistry } = createTestApp(db, { tmux: tmuxMock as any });
+  // The tmux double returns the real adapter's result shapes; only the liveness read is unknown.
+  async function launchWithUnknownLiveness(createSession: () => Promise<unknown>) {
+    const { tmux, listProcesses } = mockNativeRuntime(() => "claude-code");
+    tmux.hasSession = vi.fn(async () => { throw new Error("tmux unavailable"); });
+    tmux.createSession = vi.fn(createSession) as unknown as typeof tmux.createSession;
+    // The harness start after the terminal is the only stand-in: the route's session creation runs for real.
+    const freshLaunch = vi.fn(async () => ({ status: "launched" as const }));
+    const { app, rigRepo, sessionRegistry } = createTestApp(db, { tmux, listProcesses, freshLaunch, freshLaunchAvailable: () => true });
     const podRepo = new PodRepository(db);
     const rig = rigRepo.createRig("probe-fail-rig");
     const pod = podRepo.createPod(rig.id, "dev", "Development");
@@ -328,6 +335,8 @@ describe("Session routes", () => {
       podId: pod.id,
       agentRef: "local:agents/impl",
       profile: "default",
+      // A fresh relaunch: this route threads no runtime adapters into restore, so a resume would stop at awaiting-decision.
+      restorePolicy: "relaunch_fresh",
     });
     // Seed a running session + usable snapshot so launchNodeSubset reaches the probe
     const session = sessionRegistry.registerSession(node.id, "dev-impl@probe-fail-rig");
@@ -345,13 +354,33 @@ describe("Session routes", () => {
     const res = await app.request(`/api/rigs/${rig.id}/nodes/${encodeURIComponent("dev.impl")}/launch`, {
       method: "POST",
     });
-
+    // Always structured JSON, never a plain 500.
+    expect(res.headers.get("content-type") ?? "").toContain("application/json");
+    const body = await res.json();
     // No longer a hard 503 / target_liveness_unknown deny-by-default.
     expect(res.status).not.toBe(503);
-    const body = await res.json();
     expect(body.code).not.toBe("target_liveness_unknown");
     // The liveness uncertainty is surfaced as a non-blocking warning, never a block.
     expect((body.warnings ?? []).some((w: string) => w.includes("liveness_probe_unknown"))).toBe(true);
+    return { res, body, createSession: tmux.createSession, freshLaunch };
+  }
+
+  it("POST .../launch does NOT 503 on tmux-probe-fail — launches with a liveness warning (OPR.0.4.3.28 inversion)", async () => {
+    const { res, body, createSession, freshLaunch } = await launchWithUnknownLiveness(async () => ({ ok: true as const }));
+    expect(createSession).toHaveBeenCalled();
+    expect(freshLaunch).toHaveBeenCalled();
+    expect(res.ok).toBe(true);
+    expect(body.ok).toBe(true);
+    expect(body.launched).toEqual([expect.objectContaining({ logicalId: "dev.impl", status: "fresh-primed" })]);
+  });
+
+  it("POST .../launch on tmux-probe-fail whose session creation fails returns the failure and the liveness warning as JSON", async () => {
+    const { body, createSession, freshLaunch } = await launchWithUnknownLiveness(
+      async () => ({ ok: false as const, code: "session_create_failed", message: "tmux new-session failed" }));
+    expect(createSession).toHaveBeenCalled();
+    expect(freshLaunch).not.toHaveBeenCalled();
+    expect(body.ok).toBe(false);
+    expect(JSON.stringify(body.launched)).toContain("tmux new-session failed");
   });
 
   it("POST .../nodes/launch-subset returns no_usable_snapshot without snapshot", async () => {
@@ -376,7 +405,8 @@ describe("Session routes", () => {
   it("POST .../nodes/launch-subset launches multiple targets with usable snapshot (OPR.0.3.4.11)", async () => {
     // A successful fresh launch starts each harness: the route needs runtime adapters (as startup
     // wires them) and the snapshot needs each node's startup context (#107).
-    const { app, rigRepo } = createTestApp(db, { wireRuntimeAdapters: true });
+    const { app, rigRepo } = createTestApp(db, { wireRuntimeAdapters: true,
+      ...mockNativeRuntime(session => session.startsWith("dev-guard") ? "codex" : "claude-code") });
     const podRepo = new PodRepository(db);
     const rig = rigRepo.createRig("multi-rig");
     const pod = podRepo.createPod(rig.id, "dev", "Development");
@@ -466,6 +496,100 @@ describe("Session routes", () => {
     });
     expect(db.prepare("SELECT COUNT(*) AS n FROM sessions").get()).toEqual(before.sessions);
     expect(db.prepare("SELECT COUNT(*) AS n FROM events").get()).toEqual(before.events);
+  });
+
+  // `rig launch <rig> <seat>` and `--seats` also take a seat's session name, resolved from the rig's own inventory.
+  // Both seats can start fresh: each has its startup context and a fresh restore policy, and the route has adapters.
+  async function namedSeatsRig(name: string) {
+    const { app, rigRepo, sessionRegistry } = createTestApp(db, { wireRuntimeAdapters: true,
+      ...mockNativeRuntime(session => session.startsWith("dev-guard") ? "codex" : "claude-code") });
+    const rig = rigRepo.createRig(name);
+    const pod = new PodRepository(db).createPod(rig.id, "dev", "Development");
+    const driver = rigRepo.addNode(rig.id, "dev.driver", { runtime: "claude-code", podId: pod.id });
+    const guard = rigRepo.addNode(rig.id, "dev.guard", { runtime: "codex", podId: pod.id });
+    const { SnapshotRepository } = await import("../src/domain/snapshot-repository.js");
+    new SnapshotRepository(db).createSnapshot(rig.id, "manual", {
+      rig: { id: rig.id, name }, nodes: [driver, guard], edges: [], checkpoints: {},
+      sessions: [
+        { id: "s1", nodeId: driver.id, sessionName: `dev-driver@${name}`, status: "running", resumeType: "claude-native", resumeToken: "t1", restorePolicy: "relaunch_fresh" },
+        { id: "s2", nodeId: guard.id, sessionName: `dev-guard@${name}`, status: "running", resumeType: "codex-native", resumeToken: "t2", restorePolicy: "relaunch_fresh" },
+      ],
+      nodeStartupContext: {
+        [driver.id]: { projectionEntries: [], resolvedStartupFiles: [], startupActions: [], runtime: "claude-code" },
+        [guard.id]: { projectionEntries: [], resolvedStartupFiles: [], startupActions: [], runtime: "codex" },
+      },
+    } as any);
+    const subset = (seats: string[], plan: boolean) => app.request(`/api/rigs/${rig.id}/nodes/launch-subset`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seats, plan }),
+    });
+    const plan = (seats: string[]) => subset(seats, true);
+    const launch = (seats: string[]) => subset(seats, false);
+    return { app, rig, rigRepo, sessionRegistry, driver, guard, plan, launch };
+  }
+
+  it.each(["dev-driver", "dev-driver@named-rig"])("POST .../nodes/launch-subset takes the session name %s for its seat", async (ref) => {
+    const { plan } = await namedSeatsRig("named-rig");
+    const res = await plan([ref]);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, targetNodes: [{ logicalId: "dev.driver" }] });
+  });
+
+  it("POST .../nodes/:ref/launch starts a seat named by its session name", async () => {
+    const { app, rig } = await namedSeatsRig("single-name-rig");
+    const res = await app.request(`/api/rigs/${rig.id}/nodes/dev-driver/launch`, { method: "POST" });
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ ok: true, logicalId: "dev.driver", launched: [{ logicalId: "dev.driver" }] });
+  });
+
+  it("POST .../nodes/launch-subset takes an adopted seat's raw session name", async () => {
+    const { sessionRegistry, guard, plan } = await namedSeatsRig("adopted-name-rig");
+    sessionRegistry.registerClaimedSession(guard.id, "my-existing-claude");
+    const res = await plan(["my-existing-claude"]);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, targetNodes: [{ logicalId: "dev.guard" }], unmatchedIds: [] });
+  });
+
+  it("POST .../nodes/launch-subset counts an adopted raw name that another seat's shorthand also matches as ambiguous", async () => {
+    const { rig, rigRepo, sessionRegistry, plan } = await namedSeatsRig("raw-collision-rig");
+    const other = rigRepo.addNode(rig.id, "ops.other", { runtime: "claude-code" });
+    sessionRegistry.registerClaimedSession(other.id, "dev-driver");
+    const res = await plan(["dev-driver"]);
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: false, code: "seat_ambiguous" });
+    expect(body.ambiguousSeats).toEqual([expect.objectContaining({
+      seat: "dev-driver",
+      candidates: expect.arrayContaining([
+        { logicalId: "dev.driver", sessionName: "dev-driver@raw-collision-rig" },
+        { logicalId: "ops.other", sessionName: "dev-driver" },
+      ]),
+    })]);
+  });
+
+  it("POST .../nodes/launch-subset launches the other seats and reports a name more than one seat answers to", async () => {
+    const { rig, rigRepo, sessionRegistry, launch } = await namedSeatsRig("shared-name-rig");
+    // Registration now refuses this address; a session recorded before that check can still carry it.
+    const other = rigRepo.addNode(rig.id, "ops.other", { runtime: "claude-code" });
+    const session = sessionRegistry.registerSession(other.id, "ops-other@shared-name-rig");
+    db.prepare("UPDATE sessions SET session_name = ? WHERE id = ?").run("dev-driver@shared-name-rig", session.id);
+    const res = await launch(["dev-driver", "dev.guard"]);
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.launched.map((node: { logicalId: string }) => node.logicalId)).toEqual(["dev.guard"]);
+    expect(body.unmatchedIds).toBeUndefined();
+    expect(body.ambiguousSeats).toHaveLength(1);
+    expect(body.ambiguousSeats[0]).toMatchObject({ seat: "dev-driver" });
+    expect(body.ambiguousSeats[0].candidates.map((candidate: { logicalId: string }) => candidate.logicalId).sort()).toEqual(["dev.driver", "ops.other"]);
+    expect(body.ambiguousSeats[0].message).toContain("Name one by its logical id.");
+  });
+
+  it("POST .../launch for a seat no name matches is still 404, and names the rig's seats", async () => {
+    const { app, rig } = await namedSeatsRig("unknown-seat-rig");
+    const res = await app.request(`/api/rigs/${rig.id}/nodes/nonexistent/launch`, { method: "POST" });
+    expect(res.status).toBe(404);
+    const body = await res.json();
+    expect(body.code).toBe("node_not_found");
+    expect(body.error).toContain("dev.driver (dev-driver@unknown-seat-rig)");
   });
 
   it("POST .../nodes/launch-subset does NOT report an awaiting-decision restore as a successful launch (FR-7)", async () => {

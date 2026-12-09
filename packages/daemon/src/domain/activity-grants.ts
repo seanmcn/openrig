@@ -7,6 +7,7 @@
 
 import type Database from "better-sqlite3";
 import { createHash, randomBytes } from "node:crypto";
+import { OutboxHandler } from "./outbox-handler.js";
 import { SessionRegistry } from "./session-registry.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import { monotonicFactory } from "ulid";
@@ -116,7 +117,7 @@ export class ActivityGrantStore {
       if (active?.runId && active.grantId > grant.grantId && this.bindingMatch(active, true) !== false) return false;
       const session = this.currentSession(grant.nodeId)!;
       // Only this pending, Core-selected launch may fill an empty declaration; never overwrite a conflicting record.
-      if (grant.binding!.runtime !== "pi" && session.agent_app == null && session.agent_runner == null) {
+      if (grant.binding!.runtime !== "pi" && grant.binding!.runtime !== "omp" && session.agent_app == null && session.agent_runner == null) {
         this.db.prepare("UPDATE sessions SET agent_app = ?, agent_runner = ? WHERE id = ?")
           .run(grant.binding!.runtime, grant.binding!.runner, session.id);
       }
@@ -125,6 +126,7 @@ export class ActivityGrantStore {
         .run(at, grant.nodeId, grantId);
       this.db.prepare("UPDATE activity_grants SET activated_at = ?, session_id = ? WHERE grant_id = ? AND revoked_at IS NULL")
         .run(at, session.id, grantId);
+      new OutboxHandler(this.db).replaceRunnerRun(grant.nodeId, grant.runId);
       return true;
     })();
   }
@@ -146,7 +148,7 @@ export class ActivityGrantStore {
           && this.adoptionAnchorMatches(grant, session.session_name))));
       if (candidates.length === 1) {
         const grant = candidates[0]!;
-        if (grant.binding!.runtime !== "pi" && session.agent_app == null && session.agent_runner == null) {
+        if (grant.binding!.runtime !== "pi" && grant.binding!.runtime !== "omp" && session.agent_app == null && session.agent_runner == null) {
           this.db.prepare("UPDATE sessions SET agent_app = ?, agent_runner = ? WHERE id = ?")
             .run(grant.binding!.runtime, grant.binding!.runner, session.id);
         }
@@ -211,9 +213,10 @@ export class ActivityGrantStore {
     try {
       const anchor = grant.binding, session = this.currentSession(grant.nodeId);
       if (!anchor || !session || session.tmux_pane !== anchor.pane || session.runtime !== anchor.runtime) return false;
-      if (anchor.runtime !== "pi" && ((session.agent_app != null && session.agent_app !== anchor.runtime)
+      if (anchor.runtime === "omp" && (anchor.runner !== 0 || session.agent_app != null || (session.agent_runner ?? 0) !== 0)) return false;
+      if (anchor.runtime !== "pi" && anchor.runtime !== "omp" && ((session.agent_app != null && session.agent_app !== anchor.runtime)
         || (session.agent_runner != null && session.agent_runner !== anchor.runner))) return false;
-      const declarationMissing = anchor.runtime !== "pi" && (session.agent_app == null || session.agent_runner == null)
+      const declarationMissing = anchor.runtime !== "pi" && anchor.runtime !== "omp" && (session.agent_app == null || session.agent_runner == null)
         && !(allowUnrecorded && session.agent_app == null && session.agent_runner == null && [1, 2].includes(anchor.runner));
       const registry = new SessionRegistry(this.db);
       const current = registry.currentOccupantTenure(grant.nodeId)?.generationUuid;
@@ -262,13 +265,17 @@ export class ActivityGrantStore {
 }
 
 /** Where a grant stands against the node's occupant ledger: `current` speaks for the seat; `stale` names an occupant
- *  that has been replaced; `pending` names a reserved generation its launch hasn't registered yet. */
+ *  that has been replaced; `pending` names a reserved generation its launch hasn't registered yet; `unknown` names a
+ *  registered occupant while the current generation can't be read (null: a failed mint, or a
+ *  reader that answers null when its query fails), so whether it was replaced isn't known. */
 export function grantGeneration(grant: ActivityGrant, ledger: {
   current(nodeId: string): string | null;
   registered(nodeId: string, generation: string): boolean;
-}): "current" | "stale" | "pending" {
-  if (ledger.current(grant.nodeId) === grant.generation) return "current";
-  return ledger.registered(grant.nodeId, grant.generation) ? "stale" : "pending";
+}): "current" | "stale" | "pending" | "unknown" {
+  const current = ledger.current(grant.nodeId);
+  if (current === grant.generation) return "current";
+  if (!ledger.registered(grant.nodeId, grant.generation)) return "pending";
+  return current === null ? "unknown" : "stale";
 }
 
 /** The only activity values a guest receives. Build a guest's environment from an allow-list that includes these, never

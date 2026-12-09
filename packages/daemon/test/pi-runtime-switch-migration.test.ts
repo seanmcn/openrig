@@ -7,7 +7,9 @@ import { piRuntimeSwitchesSchema } from "./fixtures/legacy-pi-runtime-switches.j
 it.each([false, true])("retains an interrupted runtime switch when upgrading to upstream Pi switches (legacy depot=%s)", legacy => {
   const db = createDb();
   try {
-    migrate(db, ALL_MIGRATIONS.filter(migration => migration.name !== "151_pi_account_switches.sql"));
+    // A depot database from before it adopted 151: everything up to 150. Later migrations rebuild or extend
+    // seat_runtime_switches and assume 151 already ran, so they are not part of that older shape.
+    migrate(db, ALL_MIGRATIONS.filter(migration => migration.name < "151_"));
     if (legacy) migrate(db, [piRuntimeSwitchesSchema]);
     db.exec("INSERT INTO rigs (id, name) VALUES ('rig', 'upgrade'); INSERT INTO nodes (id, rig_id, logical_id) VALUES ('seat', 'rig', 'dev.build');");
     const insert = db.prepare(`INSERT INTO seat_runtime_switches
@@ -16,7 +18,8 @@ it.each([false, true])("retains an interrupted runtime switch when upgrading to 
     insert.run("old", "staging-old", "after-old", legacy ? "pi" : "claude-code");
     const before = db.prepare("SELECT * FROM seat_runtime_switches WHERE id = 'old'").get();
     migrate(db, ALL_MIGRATIONS);
-    expect(db.prepare("SELECT * FROM seat_runtime_switches WHERE id = 'old'").get()).toEqual(before);
+    // Every value the row had survives; later migrations may add columns beside them.
+    expect(db.prepare("SELECT * FROM seat_runtime_switches WHERE id = 'old'").get()).toMatchObject(before as object);
     expect(() => insert.run("duplicate", "staging-new", "after-new", "pi")).toThrow();
     db.exec("UPDATE seat_runtime_switches SET phase = 'abandoned' WHERE id = 'old'");
     insert.run("pi", "staging-new", "after-new", "pi");

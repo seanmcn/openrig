@@ -1,17 +1,15 @@
 // Route-level: the real Mission Control route and write contract, the real /api/events stream and a migrated SQLite.
 // A click on an ask with questions, from Steering or from Slack, is one queue.answer_recorded event that says how much
-// of the set is answered; a typed reply, which settles the ask, is not one.
+// of the set is answered; a typed reply that closes the whole ask is not one.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { eventsRoute } from "../src/routes/events.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = "human-test@external", ASKER = "requester@test-rig";
 const registry = { ok: true as const, entities: [{ entityId: "human-test", class: "human" as const, displayName: "Test person", address: PERSON,
@@ -29,8 +27,7 @@ afterEach(() => {
 });
 
 async function fixture() {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry,
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
@@ -47,7 +44,7 @@ async function fixture() {
   const ask = async () => (await repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "Two questions", summary: "Ship and when",
     humanIntent: "decision", humanQuestions: questions, evidenceRef: "/fixture/decision", nudge: false })).qitemId;
   // The person at the terminal, as the TUI sends it: no seat header, the primary user's authority.
-  const steering = async (body: Record<string, string>) => {
+  const steering = async (body: Record<string, unknown>) => {
     const response = await app.request("/api/mission-control/action", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ verb: "answer", actorSession: PERSON, authority: "primary-user", ...body }) });
     return { status: response.status, body: await response.json() as Record<string, unknown> };
@@ -68,7 +65,7 @@ async function fixture() {
     return text.split("\n").filter((line) => line.startsWith("data:")).map((line) => JSON.parse(line.slice(5)) as Record<string, unknown>);
   };
   const recorded = async (watermark: number) => (await eventsAfter(watermark)).filter((event) => event.type === "queue.answer_recorded");
-  return { bus, repo, ask, steering, recorded, eventsAfter };
+  return { db, bus, repo, ask, steering, recorded, eventsAfter };
 }
 
 describe("queue.answer_recorded: a person's click on an ask with questions", () => {
@@ -100,12 +97,12 @@ describe("queue.answer_recorded: a person's click on an ask with questions", () 
     expect(await f.recorded(watermark)).toEqual([expect.objectContaining({ qitemId, questionId: "when", answered: 2, questions: 2, complete: true })]);
   });
 
-  it("a typed reply settles the ask through its own transitions and records no click event (the control)", async () => {
+  it("a typed reply that closes the whole ask settles it through its own transitions and records no click event (the control)", async () => {
     const f = await fixture();
     const qitemId = await f.ask();
 
     const watermark = f.bus.maxSeq();
-    const typed = await f.steering({ qitemId, decision: "Ship it on Monday" });
+    const typed = await f.steering({ qitemId, decision: "Ship it on Monday", closeAsk: true });
     expect(typed.status).toBe(200);
     expect(f.repo.getById(qitemId)?.state).toBe("done");
     const events = await f.eventsAfter(watermark);
@@ -113,14 +110,27 @@ describe("queue.answer_recorded: a person's click on an ask with questions", () 
     expect(events.filter((event) => event.type === "queue.answer_recorded")).toEqual([]);
   });
 
+  it("an ordinary click that completes the set notifies subscribers after the answer's own commit, outside any transaction", async () => {
+    const f = await fixture();
+    const qitemId = await f.ask();
+    const seen: Array<{ type: string; inTransaction: boolean }> = [];
+    const unsubscribe = f.bus.subscribe((event) => { if (event.type === "queue.answer_recorded") seen.push({ type: event.type, inTransaction: f.db.inTransaction }); });
+    try {
+      expect((await f.steering({ qitemId, questionId: "ship", optionId: "yes" })).status).toBe(200);
+      expect((await f.steering({ qitemId, questionId: "when", optionId: "today" })).status).toBe(200);
+    } finally { unsubscribe(); }
+    expect(seen).toEqual([{ type: "queue.answer_recorded", inTransaction: false }, { type: "queue.answer_recorded", inTransaction: false }]);
+  });
+
   it("fails open: a click whose event can't be recorded is still on the ask, and its answer goes back", async () => {
     const f = await fixture();
     const qitemId = await f.ask();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const emit = f.bus.emit.bind(f.bus);
-    vi.spyOn(f.bus, "emit").mockImplementation((event) => {
+    // The click's event is persisted in the answer's own transaction envelope, so that is the write that fails.
+    const persist = f.bus.persistWithinTransaction.bind(f.bus);
+    vi.spyOn(f.bus, "persistWithinTransaction").mockImplementation((event) => {
       if (event.type === "queue.answer_recorded") throw new Error("events table unavailable");
-      return emit(event);
+      return persist(event);
     });
 
     const partial = await f.steering({ qitemId, questionId: "ship", optionId: "no" });

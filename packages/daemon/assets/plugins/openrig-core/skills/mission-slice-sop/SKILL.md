@@ -86,7 +86,7 @@ These three are a division of labour, not a chain of gates. One agent may hold a
 
 End every turn by passing the ball — a `rig queue handoff` to the next agent. The handoff verb is **transactional**: it closes the source as handed-off and mints the successor owned by `--to`, so the baton cannot be dropped. A handoff terminates only at the orchestrator seat, which holds the context to judge whether a park is legitimate.
 
-**A plain `rig queue create` row is informational** — a durable message. It is not a baton and does not carry this obligation. Use `handoff` when you are passing real work; use `create` when you are informing.
+**A `rig queue create` row is work its owner owes**, not a message. While it is pending, in progress or blocked, it counts among that seat's open work. Use `create` to give a seat new work, and `handoff` to pass on work you hold. Information alone travels as a message (`rig send`, which types into the seat's terminal and can interrupt it) or as a note on related work (`rig queue update <id> --note`, which goes into that row's history and doesn't wake its owner).
 
 Never go idle holding a baton.
 
@@ -117,6 +117,6 @@ is likely a harness suggestion or typed, from where the cursor is and whether th
 ## Moment-of-truth checklist
 
 - **Starting a slice?** → do you know what it's for and what done looks like? mockups attached (UI slices)? **Are you on the light path?** (You are, unless the mission owner assigned the overlay.)
-- **Finishing a slice?** → does `PROOF.md` say what you actually verified, by effect, including what is NOT covered? `PROGRESS.md` updated? mission `NOTES.md` refreshed? handed off via `rig queue handoff`?
+- **Finishing a slice?** → does `PROOF.md` say what you actually verified, by effect, including what is NOT covered? `PROGRESS.md` updated? mission `NOTES.md` refreshed? To close a delivered slice in place without moving the slice or its `proof/` directory (accepted judgments still require unchanged item text, policy, and cited evidence bytes), run `rig scope slice close <slice> --in-place --reason delivered` (moving to `closed/` remains the default when `--in-place` is omitted). Handed off via `rig queue handoff`?
 - **Compacting?** → file your state in mission `NOTES.md`; on restore, read it plus the active slice's `SPEC.md`, `PROGRESS.md`, and `PROOF.md`.
 - **Starting on a mission?** → read mission `SPEC.md`, `NOTES.md`, and the conventions SSOT.

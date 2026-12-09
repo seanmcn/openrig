@@ -84,6 +84,32 @@ describe("parsePaceMs", () => {
 });
 
 describe("rig walk — paced push-delivery (Atom 6)", () => {
+
+  it.each([false, true])("two-piece walk reports recorded nondelivery honestly (recorded=%s)", async recorded => {
+    const sends: RecordedSend[] = [];
+    const deps = testDeps(sends, []);
+    deps.clientFactory = () => ({
+      get: async () => ({ status: 404, data: { error: "No generation record" } }),
+      post: async (url: string, body: unknown) => {
+        sends.push({ path: url, body: body as Record<string, unknown> });
+        return { status: 200, data: recorded
+          ? { outcome: "recorded", sent: false, persisted: true, outboxIds: ["outbox-walk"] }
+          : { outcome: "delivered", sent: true } };
+      },
+    }) as never;
+    const a = tmpFile("a.md", "AAA"); const b = tmpFile("b.md", "BBB");
+    const result = await captureLogs(() => makeCmd(deps).parseAsync([
+      "node", "rig", "walk", "dev@rig", "--through", a, b, "--pace", "0s",
+    ]).then(() => {}));
+    expect(sends).toHaveLength(recorded ? 1 : 2);
+    expect(result.exitCode ?? 0).toBe(recorded ? 1 : 0);
+    if (recorded) {
+      expect(result.errLogs.join("\n")).toMatch(/recorded.*not delivered/i);
+      expect(result.errLogs.join("\n")).toContain("outbox-walk");
+      expect(result.logs.join("\n")).not.toMatch(/sent|Walked/);
+    } else expect(result.logs.join("\n")).toContain("Walked dev@rig through 2 piece(s)");
+  });
+
   for (const flag of ["--pace", "--consume-timeout", "--consume-poll", "--turn-timeout"] as const) {
     it(`S4b RED: ${flag} refuses a bare number and names the required unit suffix`, async () => {
       const sends: RecordedSend[] = [];
@@ -318,6 +344,24 @@ describe("rig walk — per-piece consumption verification (RED-first, mechanics-
     ]));
     expect(result.exitCode).toBe(succeeds ? undefined : 1);
     expect(result.logs.some(l => l.includes('"consumptionVerified":true'))).toBe(succeeds);
+  });
+
+  it.each([false, true])("caps the polling sleep at the deadline (consumed=%s)", async consumed => {
+    const w: ScriptedWorld = { record: { generationId: "g1", content: "" }, pane: "", sends: [], gets: [] };
+    if (consumed) w.sendBehavior = body => {
+      w.record.content = userRec(String(body.text)) + "\n";
+      return { status: 200, data: { ok: true } };
+    };
+    const deps = consumptionDeps(w);
+    let elapsed = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => elapsed);
+    deps.sleep = async ms => { elapsed += ms; };
+    try {
+      const result = await captureLogs(() => makeCmd(deps).parseAsync([...walkArgs,
+        "--consume-timeout", "5s", "--turn-timeout", "5s", "--consume-poll", "60s"]));
+      expect(result.exitCode).toBe(1);
+      expect(elapsed).toBe(5000);
+    } finally { clock.mockRestore(); }
   });
 
   it("reports a lost guarded submit response as unconfirmed without retrying", async () => {

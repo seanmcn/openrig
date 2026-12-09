@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { setDaemonTmuxServer, tmuxAttachCommand, tmuxServerArgs } from "../src/adapters/tmux-server.js";
+import { exactTarget, setDaemonTmuxServer, tmuxAttachCommand, tmuxServerArgs, tmuxUnsetWindowSizeCommand } from "../src/adapters/tmux-server.js";
 import { composeView, type ViewMemberInput } from "../src/domain/terminal/view-composer.js";
 
 describe("the daemon's tmux server", () => {
@@ -25,8 +25,9 @@ describe("the daemon's tmux server", () => {
     expect(tmuxServerArgs({}, 501)).toEqual([]);
     expect(tmuxServerArgs({ TMUX: "" }, 501)).toEqual([]);
     expect(tmuxServerArgs({ TMUX: " ,1,0" }, 501)).toEqual([]);
-    // Outside tmux the daemon shares the TMUX_TMPDIR of the shell that started it: today's form.
-    expect(tmuxServerArgs({ TMUX_TMPDIR: base }, 501)).toEqual([]);
+    // A new terminal need not inherit the daemon's custom temporary directory.
+    expect(tmuxServerArgs({ TMUX_TMPDIR: base }, 501)).toEqual(["-S", join(base, "tmux-501", "default")]);
+    expect(tmuxServerArgs({ TMUX_TMPDIR: join(base, "missing") }, 501)).toEqual([]);
     expect(tmuxServerArgs({ TMUX: `${standard}/default,123,0` }, 501)).toEqual([]);
     expect(tmuxServerArgs({ TMUX: `${standard}/default,123,0`, TMUX_TMPDIR: "/tmp" }, 501)).toEqual([]);
   });
@@ -54,6 +55,22 @@ describe("the daemon's tmux server", () => {
     expect(tmuxAttachCommand("dev-build@starter")).toBe("tmux -L person attach -t dev-build@starter");
     setDaemonTmuxServer(["-S", "/tmp/my sockets/team"]);
     expect(tmuxAttachCommand("dev-build@starter")).toBe("tmux -S '/tmp/my sockets/team' attach -t dev-build@starter");
+  });
+
+  it("names the window by its id, on the daemon's server, in the command that drops a window's own window-size", () => {
+    expect(tmuxUnsetWindowSizeCommand("@7")).toBe("tmux set-window-option -t @7 -u window-size");
+    setDaemonTmuxServer(["-L", "person"]);
+    expect(tmuxUnsetWindowSizeCommand("@7")).toBe("tmux -L person set-window-option -t @7 -u window-size");
+    setDaemonTmuxServer(["-S", "/tmp/my sockets/team"]);
+    expect(tmuxUnsetWindowSizeCommand("@7")).toBe("tmux -S '/tmp/my sockets/team' set-window-option -t @7 -u window-size");
+  });
+
+  it("quotes a server name with `=`, which zsh would read as a command lookup", () => {
+    setDaemonTmuxServer(["-L", "=person"]);
+    expect(tmuxUnsetWindowSizeCommand("@7")).toBe("tmux -L '=person' set-window-option -t @7 -u window-size");
+    expect(tmuxAttachCommand("dev-build@starter")).toBe("tmux -L '=person' attach -t dev-build@starter");
+    setDaemonTmuxServer(["-S", "/tmp/a=b/team"]);
+    expect(tmuxUnsetWindowSizeCommand("@7")).toBe("tmux -S '/tmp/a=b/team' set-window-option -t @7 -u window-size");
   });
 
   it("quotes a session name that would otherwise reach the shell as code", () => {
@@ -84,6 +101,23 @@ describe("the daemon's tmux server", () => {
     ]).size).toBe(3);
     // A separator that is not final is not touched, and ordinary names keep their bytes.
     expect(tmuxAttachCommand("a;b")).toBe("tmux attach -t 'a;b'");
+    expect(tmuxAttachCommand("dev-build@starter")).toBe("tmux attach -t dev-build@starter");
+  });
+
+  it("writes an exact session target as `=name:`, and passes ids and window targets through", () => {
+    expect(exactTarget("dev-impl@my-rig")).toBe("=dev-impl@my-rig:");
+    expect(exactTarget("a.b@c")).toBe("=a.b@c:");
+    expect(exactTarget("=lit")).toBe("==lit:");
+    for (const passed of ["$2", "%3", "@1", "dev-impl@my-rig:1", "=dev-impl@my-rig:0.1"]) expect(exactTarget(passed)).toBe(passed);
+  });
+
+  it("ends a dotted session's word with `:`, so tmux 3.7a and later don't split it at the `.`", () => {
+    // tmux 3.7a+ keeps a `.` in an adopted session's name, and reads `a.b` as session `a`, pane `b`; `a.b:` is session `a.b`.
+    expect(tmuxAttachCommand("dev.impl@my.rig")).toBe("tmux attach -t dev.impl@my.rig:");
+    expect(tmuxAttachCommand("=odd.name")).toBe("tmux attach -t '==odd.name:'");
+    // With the `:` after it, a final `;` no longer ends the word, so it needs no escape.
+    expect(tmuxAttachCommand("report.v2;")).toBe("tmux attach -t 'report.v2;:'");
+    // A name without a `.` is unchanged.
     expect(tmuxAttachCommand("dev-build@starter")).toBe("tmux attach -t dev-build@starter");
   });
 

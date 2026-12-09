@@ -1,11 +1,13 @@
 import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
 import type { Context } from "hono";
-import { expectedConversation, resolveExpectedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
+import { expectedConversation, resolveExpectedConversation, resolveVerifiedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { unknownModelObservation, type CurrentModelReader } from "../domain/model-divergence/current-model-reader.js";
+import { RemoteControlObservationStore } from "../domain/remote-control-observations.js";
 import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-capture.js";
 import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
+import { NATIVE_SESSIONS_PAGE, nativeSessionsForNode, nativeSessionRecord } from "../domain/native-session-history.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { NodeLauncher } from "../domain/node-launcher.js";
@@ -23,10 +25,11 @@ import {
   getNodeDetail,
   getNodeInventoryWithContext,
   getNodeDetailWithContext,
+  deriveCanonicalFromEntry,
 } from "../domain/node-inventory.js";
 import type { ContextUsageStore } from "../domain/context-usage-store.js";
 import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
-import type { SessionTransport } from "../domain/session-transport.js";
+import type { CaptureResult, SessionTransport } from "../domain/session-transport.js";
 import type { PreviewRateLimiter } from "../domain/preview/preview-rate-limiter.js";
 import type { ClaimService } from "../domain/claim-service.js";
 import type { PodRigInstantiator } from "../domain/rigspec-instantiator.js";
@@ -39,15 +42,8 @@ import type { MiddlewareHandler } from "hono";
 import type { EventBus } from "../domain/event-bus.js";
 import { validateResumeToken } from "../domain/resume-token-validation.js";
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
-import { ProcessCensus } from "../domain/process-census.js";
-import { CodexThreadIdResolver } from "../domain/codex-thread-id.js";
-import { resolveLiveCodexThreadId } from "../domain/model-divergence/current-generation-record.js";
-import { SeatIdentityStore } from "../domain/seat-identity-store.js";
-import { parseSqliteUtcMs } from "../domain/sqlite-time.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
 
-const generationCensus = new ProcessCensus({ freshnessMs: 0 }); // coalesce concurrent receipts; recheck each later read
-const generationThreadIds = new CodexThreadIdResolver({ codexHome: process.env.CODEX_HOME || undefined });
 
 /** The node inventory's synchronous steps run one at a time, each after a turn of the event loop. They're SQLite work
  *  that can't yield, so concurrent requests ran their whole builds back to back and a read queued behind a burst (a
@@ -96,6 +92,34 @@ function getDeps(c: { get: (key: string) => unknown }) {
   };
 }
 
+/** A seat a launch names: its logical or node id, as before, or else a session name, matched against this rig's
+ *  inventory by the name each seat records (an adopted seat's raw tmux name) or derives, never by converting the string.
+ *  The ref is compared as given and, when it has no `@`, also as `ref@<rig>`. One seat is the seat. More than one, or
+ *  none, names the rig's candidate seats with their session names. */
+function resolveLaunchSeat(db: Parameters<typeof getNodeInventory>[0], rigId: string, rig: { rig: { name: string }; nodes: Array<{ id: string; logicalId: string }> }, ref: string):
+  { ok: true; logicalId: string }
+  | { ok: false; code: "node_not_found"; error: string }
+  | { ok: false; code: "seat_ambiguous"; error: string; candidates: Array<{ logicalId: string; sessionName: string | null }> } {
+  const direct = rig.nodes.find((node) => node.logicalId === ref || node.id === ref);
+  if (direct) return { ok: true, logicalId: direct.logicalId };
+  const inventory = getNodeInventory(db, rigId);
+  const wanted = new Set(ref.includes("@") ? [ref] : [ref, `${ref}@${rig.rig.name}`]);
+  const named = (name: string | null | undefined) => name != null && wanted.has(name);
+  const sessionName = (entry: (typeof inventory)[number]) => entry.canonicalSessionName ?? deriveCanonicalFromEntry(entry);
+  const matches = [...new Map(inventory
+    .filter((entry) => named(entry.canonicalSessionName) || named(deriveCanonicalFromEntry(entry)))
+    .map((entry) => [entry.logicalId, entry])).values()];
+  if (matches.length === 1) return { ok: true, logicalId: matches[0]!.logicalId };
+  const listed = (entries: typeof inventory) => entries.map((entry) => `${entry.logicalId} (${sessionName(entry) ?? "no session name"})`).join(", ");
+  return matches.length > 1
+    ? {
+      ok: false, code: "seat_ambiguous",
+      error: `"${ref}" matches more than one seat in rig "${rig.rig.name}": ${listed(matches)}. Name one by its logical id.`,
+      candidates: matches.map((entry) => ({ logicalId: entry.logicalId, sessionName: sessionName(entry) ?? null })),
+    }
+    : { ok: false, code: "node_not_found", error: `Node "${ref}" not found in rig "${rig.rig.name}"${inventory.length > 0 ? `. Its seats: ${listed(inventory)}` : ""}.` };
+}
+
 function narrowLaunchErrorStatus(code: string | undefined): 404 | 409 | 500 {
   if (code === "rig_not_found" || code === "no_matching_nodes" || code === "snapshot_not_found" || code === "snapshot_wrong_rig" || code === "no_usable_snapshot") return 404;
   if (code === "snapshot_unusable" || code === "selection_changed") return 409;
@@ -125,6 +149,7 @@ sessionsRoutes.get("/", (c) => {
 
 // GET /api/rigs/:rigId/nodes — node inventory projection
 // ?refresh=true triggers a context-monitor re-sample before responding
+// ?model=false skips the model observation (each row reads it as not-requested), for a reader that discards it
 nodesRoutes.get("/", observeInventoryHandler, async (c) => {
   const rigId = c.req.param("rigId")!;
   const deps = getDeps(c);
@@ -197,15 +222,49 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
   // always present, so "not yet known" is a value, never an absence a consumer can misread.
   // selfHostId ONLY — never host.name (display-only; the DP4 conflation healthz already refuses).
   const hostSelfId = getSelfHostId();
-  const modelReader = c.get("currentModelReader" as never) as CurrentModelReader | undefined;
+  const skipModel = c.req.query("model") === "false";
+  const modelReader = skipModel ? undefined : c.get("currentModelReader" as never) as CurrentModelReader | undefined;
   const observations = modelReader ? await modelReader.observeInventory(withTerminalAndWork) : null;
+  // #3513: the Remote Control session the seat's own hooks last reported, for its current occupant and conversation;
+  // null when none applies. An observation with its time ("last seen"), not proof of a live connection.
+  const remoteControlStore = new RemoteControlObservationStore(deps.rigRepo.db);
+  const remoteControlOf = (nodeId: string) => {
+    try {
+      return remoteControlStore.current({ nodeId,
+        isCurrentOccupant: (generation) => deps.sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation) });
+    } catch {
+      return null;
+    }
+  };
   const nodes = withTerminalAndWork.map((n, i) => ({ ...n, hostSelfId,
-    modelObservation: observations?.[i] ?? unknownModelObservation("observer-unavailable"),
+    modelObservation: observations?.[i] ?? unknownModelObservation(skipModel ? "not-requested" : "observer-unavailable"),
+    remoteControl: remoteControlOf(n.nodeId),
   }));
   return c.json(nodes);
 });
 
 // GET /api/rigs/:rigId/nodes/:logicalId — node detail
+// GET /api/rigs/:rigId/nodes/:logicalId/native-sessions?limit=&cursor=
+// A seat's native sessions, newest first, by its node identity: how each began and every start into it, what was seen of a
+// recap, when it ended and whether its record can still be read. Paged: pass nextCursor back as cursor for older ones. The
+// node read's admission; no native ids or tokens.
+nodesRoutes.get("/:logicalId/native-sessions", (c) => {
+  const rigId = c.req.param("rigId")!;
+  const logicalId = c.req.param("logicalId")!;
+  const deps = getDeps(c);
+  if (!deps.rigRepo.getRig(rigId)) return c.json({ error: `Rig "${rigId}" not found. List rigs with: rig ps` }, 404);
+  const node = deps.rigRepo.db.prepare("SELECT id FROM nodes WHERE rig_id = ? AND logical_id = ?").get(rigId, logicalId) as { id: string } | undefined;
+  if (!node) return c.json({ error: `Node "${logicalId}" not found in rig "${rigId}". Check node IDs with: rig ps --nodes` }, 404);
+  const limitRaw = c.req.query("limit"), cursor = c.req.query("cursor") || undefined;
+  const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+    return c.json({ error: "invalid_limit", message: `limit must be a whole number from 1 to ${NATIVE_SESSIONS_PAGE.max}.` }, 400);
+  }
+  const page = nativeSessionsForNode(deps.rigRepo.db, node.id, { limit, cursor });
+  if (!page) return c.json({ error: "invalid_cursor", message: `'${cursor}' isn't one of this seat's native sessions. Start again without cursor.` }, 400);
+  return c.json({ nodeId: node.id, ...page });
+});
+
 nodesRoutes.get("/:logicalId", async (c) => {
   const rigId = c.req.param("rigId")!;
   const logicalId = c.req.param("logicalId")!;
@@ -225,6 +284,12 @@ nodesRoutes.get("/:logicalId", async (c) => {
     seatActivity: deps.seatActivityService,
     agentActivity: deps.agentActivityStore,
   });
+  if (detail.canonicalSessionName && deps.agentActivityStore) {
+    detail.latestHookActivity = deps.agentActivityStore.getLatestForNode({
+      nodeId: detail.nodeId, sessionName: detail.canonicalSessionName,
+      order: detail.runtime === "claude-code" ? "source" : "arrival",
+    });
+  }
   Object.assign(detail, {
     needsAttention: detailWithTerminalAndWork?.needsAttention,
     arbitratedNeedsInput: detailWithTerminalAndWork?.arbitratedNeedsInput,
@@ -293,10 +358,9 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     return c.json({ ok: false, code: "rig_not_found", error: `Rig "${rigId}" not found` }, 404);
   }
 
-  const node = rig.nodes.find((entry) => entry.logicalId === logicalId || entry.id === logicalId);
-  if (!node) {
-    return c.json({ ok: false, code: "node_not_found", error: `Node "${logicalId}" not found in rig "${rigId}"` }, 404);
-  }
+  const seat = resolveLaunchSeat(rigRepo.db, rigId, rig, logicalId);
+  if (!seat.ok) return c.json({ ok: false, code: seat.code, error: seat.error }, seat.code === "seat_ambiguous" ? 409 : 404);
+  const node = rig.nodes.find((entry) => entry.logicalId === seat.logicalId)!;
 
   const body = await c.req.json().catch(() => ({})) as { snapshotId?: string; retryStartupFrom?: { member?: Record<string, unknown>; rigRoot?: string } };
   if (body.retryStartupFrom !== undefined) {
@@ -307,7 +371,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     const instantiator = c.get("podInstantiator" as never) as PodRigInstantiator | undefined;
     if (!instantiator) return c.json({ ok: false, code: "internal_error", message: "Pod instantiator unavailable" }, 500);
     const result = await instantiator.retryFirstStart(rigId, node.id, retry.member, retry.rigRoot);
-    return c.json(result, result.ok ? 201 : result.code === "failed" ? 500 : 409);
+    return c.json(result, result.ok ? 201 : processLimitsStatus(result.code) ?? (result.code === "failed" ? 500 : 409));
   }
 
   if (node.podId || body.snapshotId !== undefined) {
@@ -316,7 +380,8 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
       const firstStart = await instantiator?.launchFirstMaterializedNode(rigId, node.id);
       if (firstStart) {
         if (firstStart.ok) (c.get("snapshotCapture" as never) as SnapshotCapture | undefined)?.captureSnapshot(rigId, "auto-rehydrate");
-        return c.json(firstStart, firstStart.ok ? 201 : firstStart.code === "target_liveness_unknown" ? 503 : 409);
+        return c.json(firstStart, firstStart.ok ? 201
+          : processLimitsStatus(firstStart.code) ?? (firstStart.code === "target_liveness_unknown" ? 503 : 409));
       }
     }
     const { restoreOrchestrator } = getDeps(c);
@@ -353,18 +418,28 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     return c.json(result);
   }
 
-  const result = await nodeLauncher.launchNode(rigId, logicalId);
+  const result = await nodeLauncher.launchNode(rigId, node.logicalId);
 
   if (!result.ok) {
     const status = result.code === "node_not_found" ? 404
       : result.code === "already_bound" ? 409
       : result.code === "invalid_session_name" ? 400
+      // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry.
+      : result.code === "process_limits_unverified" ? 409
+      : /^process_limits_/.test(result.code) ? 422
       : 500;
     return c.json(result, status);
   }
 
   return c.json(result, 201);
 });
+
+/** #3253: the HTTP status of a launch refused for the seat's process limit, as the legacy launch maps it (only an
+ *  unverified check may pass on retry: 409; the rest are 422); undefined for any other code. */
+function processLimitsStatus(code: string | undefined): 409 | 422 | undefined {
+  if (code === "process_limits_unverified") return 409;
+  return code !== undefined && /^process_limits_/.test(code) ? 422 : undefined;
+}
 
 // POST /api/rigs/:rigId/nodes/launch-subset — multi-target managed subset launch
 nodesRoutes.post("/launch-subset", async (c) => {
@@ -377,11 +452,29 @@ nodesRoutes.post("/launch-subset", async (c) => {
   if (!Array.isArray(body.seats) || body.seats.length === 0) {
     return c.json({ ok: false, code: "invalid_request", error: "Request body must include a non-empty 'seats' array of logical IDs" }, 400);
   }
+  // Each seat may be named by its session name too. A name more than one seat answers to isn't launched: it's reported in
+  // `ambiguousSeats` with its candidates, beside `unmatchedIds`, and the other seats go ahead. One that matches nothing is
+  // passed on as given, and the launch reports it unmatched as before.
+  const rig = getDeps(c).rigRepo.getRig(rigId);
+  const seats: string[] = [];
+  const ambiguousSeats: Array<{ seat: string; candidates: Array<{ logicalId: string; sessionName: string | null }>; message: string }> = [];
+  for (const ref of body.seats) {
+    const seat = rig && typeof ref === "string" ? resolveLaunchSeat(getDeps(c).rigRepo.db, rigId, rig, ref) : null;
+    if (seat && !seat.ok && seat.code === "seat_ambiguous") {
+      ambiguousSeats.push({ seat: ref, candidates: seat.candidates, message: seat.error });
+      continue;
+    }
+    seats.push(seat?.ok ? seat.logicalId : ref);
+  }
+  const ambiguity = ambiguousSeats.length > 0 ? { ambiguousSeats } : {};
+  if (seats.length === 0) {
+    return c.json({ ok: false, code: "seat_ambiguous", error: "Each seat named matches more than one seat, so there is nothing to launch.", ...ambiguity }, 409);
+  }
   const result = body.plan === true
-    ? restoreOrchestrator.planNodeSubset(rigId, body.seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, nonTargetMode: body.nonTargetMode })
-    : await restoreOrchestrator.launchNodeSubset(rigId, body.seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, ...(await resumeLaunchOpts(c)) });
+    ? restoreOrchestrator.planNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, nonTargetMode: body.nonTargetMode })
+    : await restoreOrchestrator.launchNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, ...(await resumeLaunchOpts(c)) });
   if (!result.ok) {
-    return c.json(result, narrowLaunchErrorStatus(result.code));
+    return c.json({ ...result, ...ambiguity }, narrowLaunchErrorStatus(result.code));
   }
   // OPR.0.4.3.20 FR-7 — a target that landed awaiting-decision / attention_required /
   // failed is NOT launched (no running session). Success requires at least one running
@@ -391,7 +484,7 @@ nodesRoutes.post("/launch-subset", async (c) => {
   const nonRunning = launchedEntries.filter((n) => !launchStatusIsRunning(n.status));
   const running = launchedEntries.filter((n) => launchStatusIsRunning(n.status));
   const status = nonRunning.length > 0 ? 409 : running.length > 0 ? 201 : 200;
-  return c.json({ ...result, ok: nonRunning.length === 0 && result.ok }, status);
+  return c.json({ ...result, ...ambiguity, ok: nonRunning.length === 0 && result.ok }, status);
 });
 
 // GET /api/rigs/:rigId/nodes/:logicalId/preview?lines=N
@@ -404,6 +497,24 @@ nodesRoutes.post("/launch-subset", async (c) => {
 // Returns 404 when the rig/node/session can't be resolved (UI surfaces
 // this as "preview unavailable on this rig"). Returns 503 when
 // SessionTransport is missing from context (degraded daemon).
+const previewCaptures = new WeakMap<SessionTransport, Map<string, Promise<CaptureResult>>>();
+
+/** Share only overlapping reads of the same seat and line count. Settled failures are never retained. */
+async function capturePreview(transport: SessionTransport, sessionName: string, lines: number): Promise<CaptureResult> {
+  let captures = previewCaptures.get(transport);
+  if (!captures) { captures = new Map(); previewCaptures.set(transport, captures); }
+  const key = JSON.stringify([sessionName, lines]);
+  const existing = captures.get(key);
+  if (existing) return existing;
+  const pending = transport.capture(sessionName, { lines });
+  captures.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    captures.delete(key);
+  }
+}
+
 nodesRoutes.get("/:logicalId/preview", terminalAuthGuard(), async (c) => {
   const rigId = c.req.param("rigId")!;
   const logicalId = c.req.param("logicalId")!;
@@ -449,7 +560,7 @@ nodesRoutes.get("/:logicalId/preview", terminalAuthGuard(), async (c) => {
     return c.json(cached.payload);
   }
 
-  const result = await sessionTransport.capture(sessionName, { lines });
+  const result = await capturePreview(sessionTransport, sessionName, lines);
   if (!result.ok) {
     return c.json({
       error: result.reason ?? "capture_failed",
@@ -559,7 +670,7 @@ sessionAdminRoutes.get("/:sessionName/preview", terminalAuthGuard(), async (c) =
   const cached = rateLimiter?.get(cacheKey);
   if (cached) return c.json(cached.payload);
 
-  const result = await sessionTransport.capture(sessionName, { lines });
+  const result = await capturePreview(sessionTransport, sessionName, lines);
   if (!result.ok) {
     return c.json({
       error: result.reason ?? "capture_failed",
@@ -747,6 +858,59 @@ sessionAdminRoutes.post("/:sessionRef/unclaim", terminalAuthGuard(), async (c) =
   return c.json(result, 200);
 });
 
+// Cap the served suffix — the caller polls; a runaway record must not become a runaway response.
+const MAX_SUFFIX_BYTES = 8 * 1024 * 1024;
+
+/** Serve a native record's identity and, with sinceBytes, its raw suffix: the one reader the current and earlier record
+ *  routes share. Identity and bytes come from the same open file; appends preserve the identity, and replacing a record at
+ *  the same path changes it, even if its native id is unchanged. Throws when the file can't be opened or read. */
+function serveNativeRecord(c: Context, o: {
+  fs: typeof import("node:fs"); path: string; generation: string | null; sessionId: string; runtime: string; since: number; sinceRaw: string | undefined;
+  checkIdentity: boolean; mismatchCode: string; receipt: Record<string, unknown>; assertCurrent?: () => void;
+}): Response {
+  const { fs } = o;
+  const fd = fs.openSync(o.path, "r");
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error("record is not a regular file");
+    const totalBytes = stat.size;
+    const generationId = JSON.stringify([o.generation, o.sessionId, o.path, stat.dev, stat.ino, stat.birthtimeMs]);
+    if (o.checkIdentity) {
+      // Native records are append-only. Identify the opened file at its first identity-bearing line,
+      // rather than parsing megabytes of old conversation again on every suffix poll.
+      let pending = "", nativeId: string | undefined;
+      for (let offset = 0; offset < Math.min(totalBytes, MAX_SUFFIX_BYTES) && nativeId === undefined;) {
+        const chunk = Buffer.alloc(Math.min(64 * 1024, totalBytes - offset, MAX_SUFFIX_BYTES - offset));
+        const n = fs.readSync(fd, chunk, 0, chunk.length, offset);
+        if (!n) break;
+        pending += chunk.subarray(0, n).toString("utf8"); offset += n;
+        for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
+          const line = pending.slice(0, newline); pending = pending.slice(newline + 1);
+          let row;
+          try { row = JSON.parse(line); } catch { /* explicit no-answer below */ }
+          if (o.runtime === "codex") {
+            nativeId = row?.type === "session_meta" && typeof row.payload?.id === "string" ? row.payload.id : "";
+            break;
+          }
+          if (typeof row?.sessionId === "string") { nativeId = row.sessionId; break; }
+        }
+      }
+      if (nativeId !== o.sessionId) {
+        return c.json({ error: o.mismatchCode, message: "The opened record does not identify the selected native conversation." }, 409);
+      }
+    }
+    o.assertCurrent?.();
+    if (o.sinceRaw === undefined) return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt });
+    if (o.since > totalBytes) return c.json({ error: "record_truncated", message: "Generation record shrank below the requested byte boundary." }, 409);
+    const length = Math.min(totalBytes - o.since, MAX_SUFFIX_BYTES);
+    const buf = Buffer.alloc(length);
+    const read = fs.readSync(fd, buf, 0, length, o.since);
+    return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt, suffix: buf.subarray(0, read).toString("utf8"), truncated: totalBytes - o.since > read });
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 // GET /api/sessions/:sessionName/generation-record?sinceBytes=N
 // Mechanics-gate fix (desk ruling d9b3989a): the CONSUMPTION-BY-EFFECT source for `rig walk`.
 // Serves the seat's current-generation append-only conversation record identity plus the suffix
@@ -757,6 +921,8 @@ sessionAdminRoutes.post("/:sessionRef/unclaim", terminalAuthGuard(), async (c) =
 // Round-2 (r2 HIGH-2): raw conversation bytes with no transcript redaction — a TERMINAL-CLASS
 // surface behind the same bearer gate as its neighbors (401/401/200; null-token loopback passes).
 const generationRecord = async (c: Context) => {
+  // #3886: load before identity checks; no await may separate their closing read from openSync.
+  const fs = await import("node:fs");
   const sessionName = c.req.param("sessionName")!;
   let expected: ExpectedConversation | undefined;
   if (c.req.path.endsWith("/generation-record-expected")) {
@@ -780,47 +946,13 @@ const generationRecord = async (c: Context) => {
       sessionId = original.identity.nativeId; transcriptPath = original.path;
     } catch (error) { return c.json({ error: error instanceof DeliveryGuardError ? error.code : "expected_identity_unavailable", message: (error as Error).message }, 409); }
   } else if (runtime === "codex") {
-    const binding = registry.getBindingForNode(context!.nodeId);
-    const identity = new SeatIdentityStore(registry.db).getForNode(context!.nodeId);
-    if (!occupant || !binding?.tmuxPane || binding.tmuxSession !== sessionName
-      || identity?.verdict !== "verified" || identity.sessionName !== sessionName
-      || identity.evidence.registeredPane !== binding.tmuxPane
-      || !(Date.parse(identity.observedAt) >= parseSqliteUtcMs(occupant.bootAt))) {
-      return c.json({ error: "record_identity_unverified", message: `No verified current occupant/pane binding for '${sessionName}'.` }, 409);
-    }
     try {
-      const pid = await tmuxAdapter?.getPanePid?.(binding.tmuxPane);
-      // A shell or launcher can be the pane root; legacy verdicts only recorded one PID.
-      const verifiedPanePid = identity.evidence.observedPanePid ?? identity.evidence.observedPid;
-      if (!pid || pid !== verifiedPanePid) {
-        return c.json({ error: "record_identity_unverified", message: `The bound pane for '${sessionName}' no longer matches its verified occupant.` }, 409);
-      }
-      let verifiedNativeThreadId: string | undefined;
-      const live = await resolveLiveCodexThreadId(binding.tmuxPane, {
-        getPanePid: async () => pid,
-        listProcesses: () => generationCensus.list(),
-        readThreadIdByPid: async (nativePid, startedAt) => {
-          const threadId = startedAt ? await generationThreadIds.resolve(nativePid, startedAt) : undefined;
-          if (nativePid === identity.evidence.observedPid) verifiedNativeThreadId = threadId;
-          return threadId;
-        },
-      });
-      if (!live.ok) return c.json({ error: "record_identity_unverified", message: live.reason }, 409);
-      sessionId = live.id;
-      transcriptPath = store.readCodexTranscriptPath(sessionId);
-      // Dual-PID verdicts must name the process whose thread was selected; legacy verdicts only identify the root. A different
-      // conversation under a surviving wrapper isn't a binding change, so it says what it is.
-      if (identity.evidence.observedPanePid != null && verifiedNativeThreadId !== sessionId) {
-        return c.json({ error: "record_identity_unverified", message: `The Codex conversation in the pane for '${sessionName}' isn't the one its verified process owned, so no generation record is served.` }, 409);
-      }
-      if (registry.currentOccupantTenure(context!.nodeId)?.generationUuid !== occupant.generationUuid
-        || registry.getBindingForNode(context!.nodeId)?.tmuxPane !== binding.tmuxPane
-        || await tmuxAdapter.getPanePid?.(binding.tmuxPane) !== pid) {
-        return c.json({ error: "record_identity_unverified", message: `The occupant binding changed while resolving '${sessionName}'.` }, 409);
-      }
-    } catch (err) {
-      return c.json({ error: "record_identity_unverified", message: `Cannot resolve '${sessionName}': ${(err as Error).message}` }, 409);
-    }
+      original = await resolveVerifiedConversation({ nodeId: context!.nodeId, sessionName, runtime: "codex" }, registry, tmuxAdapter, store);
+      sessionId = original.identity.nativeId;
+      transcriptPath = original.path;
+    } catch (error) { return c.json({ error: "record_identity_unverified",
+      message: error instanceof DeliveryGuardError && error.code === "expected_identity_mismatch"
+        ? `The occupant binding changed while resolving '${sessionName}'.` : (error as Error).message }, 409); }
   } else {
     const usage = store.readAndNormalize(sessionName);
     transcriptPath = usage.transcriptPath;
@@ -829,63 +961,54 @@ const generationRecord = async (c: Context) => {
   if (!transcriptPath || !sessionId) {
     return c.json({ error: "unsupported_runtime", message: `No current-generation record resolves for '${sessionName}' (${runtime}) — consumption cannot be verified for this seat.` }, 409);
   }
-  const fs = await import("node:fs");
   const sinceRaw = c.req.query("sinceBytes");
   const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
   if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
     return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
   }
-  // Cap the served suffix — the caller polls; a runaway record must not become a runaway response.
-  const MAX_SUFFIX_BYTES = 8 * 1024 * 1024;
   try {
     if (expected) { original = await resolveExpectedConversation(expected, registry, tmuxAdapter, store); transcriptPath = original.path; }
-    const fd = fs.openSync(original?.path ?? transcriptPath, "r");
-    try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile()) throw new Error("record is not a regular file");
-      const totalBytes = stat.size;
-      // Identity and bytes come from the same open file. Appends preserve this identity;
-      // replacing a rollout at the same path changes it, even if its native id is unchanged.
-      const generationId = JSON.stringify([original?.generation ?? occupant?.generationUuid ?? null, sessionId, transcriptPath, stat.dev, stat.ino, stat.birthtimeMs]);
-      if (runtime === "codex" || expected) {
-        // Native records are append-only. Identify the opened file at its first identity-bearing line,
-        // rather than parsing megabytes of old conversation again on every suffix poll.
-        let pending = "", nativeId: string | undefined;
-        for (let offset = 0; offset < Math.min(totalBytes, MAX_SUFFIX_BYTES) && nativeId === undefined;) {
-          const chunk = Buffer.alloc(Math.min(64 * 1024, totalBytes - offset, MAX_SUFFIX_BYTES - offset));
-          const n = fs.readSync(fd, chunk, 0, chunk.length, offset);
-          if (!n) break;
-          pending += chunk.subarray(0, n).toString("utf8"); offset += n;
-          for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
-            const line = pending.slice(0, newline); pending = pending.slice(newline + 1);
-            let row;
-            try { row = JSON.parse(line); } catch { /* explicit no-answer below */ }
-            if (runtime === "codex") {
-              nativeId = row?.type === "session_meta" && typeof row.payload?.id === "string" ? row.payload.id : "";
-              break;
-            }
-            if (typeof row?.sessionId === "string") { nativeId = row.sessionId; break; }
-          }
-        }
-        if (nativeId !== sessionId) {
-          return c.json({ error: expected ? "expected_identity_mismatch" : "record_identity_mismatch",
-            message: "The opened record does not identify the selected native conversation." }, 409);
-        }
-      }
-      original?.assertCurrent();
-      const receipt = expected ? { checkedIdentity: expected, identityContract: 1 as const } : {};
-      if (sinceRaw === undefined) return c.json({ generationId, sessionId, runtime, totalBytes, ...receipt });
-      if (since > totalBytes) return c.json({ error: "record_truncated", message: "Generation record shrank below the requested byte boundary." }, 409);
-      const length = Math.min(totalBytes - since, MAX_SUFFIX_BYTES);
-      const buf = Buffer.alloc(length);
-      const read = fs.readSync(fd, buf, 0, length, since);
-      return c.json({ generationId, sessionId, runtime, totalBytes, ...receipt, suffix: buf.subarray(0, read).toString("utf8"), truncated: totalBytes - since > read });
-    } finally {
-      fs.closeSync(fd);
-    }
+    original?.assertCurrent();
+    return serveNativeRecord(c, {
+      fs, path: original?.path ?? transcriptPath, generation: original?.generation ?? occupant?.generationUuid ?? null, sessionId, runtime,
+      since, sinceRaw, checkIdentity: runtime === "codex" || !!expected, mismatchCode: expected ? "expected_identity_mismatch" : "record_identity_mismatch",
+      receipt: expected ? { checkedIdentity: expected, identityContract: 1 as const } : {}, assertCurrent: () => original?.assertCurrent(),
+    });
   } catch (err) {
-    return c.json({ error: expected ? err instanceof DeliveryGuardError ? err.code : "expected_identity_unavailable" : "record_unreadable", message: `Generation record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
+    return c.json({ error: expected ? err instanceof DeliveryGuardError ? err.code : "expected_identity_unavailable"
+      : err instanceof DeliveryGuardError ? "record_identity_unverified" : "record_unreadable", message: `Generation record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
   }
 };
+// GET /api/sessions/:sessionName/generation-record-session?nodeId=<node>&session=<entry id>&sinceBytes=N
+// An EARLIER native session's record, chosen by the id its native-sessions entry carries for this seat's node: the native id
+// and runtime Core recorded for that session pick the file, never a native id from the caller. The same terminal class,
+// raw bytes and response as generation-record (not a redacted transcript).
+const earlierSessionRecord = async (c: Context) => {
+  const fs = await import("node:fs");
+  const sessionName = c.req.param("sessionName")!;
+  const nodeId = c.req.query("nodeId") ?? "", entryId = c.req.query("session") ?? "";
+  if (!nodeId || !entryId) return c.json({ error: "invalid_session_ref", message: "nodeId and session (a native-sessions entry id) are required." }, 400);
+  const registry = c.get("sessionRegistry" as never) as SessionRegistry;
+  const seats = registry.db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND session_name = ? LIMIT 1").get(nodeId, sessionName);
+  const ref = seats ? nativeSessionRecord(registry.db, nodeId, entryId) : null;
+  if (!ref) return c.json({ error: "session_not_for_node", message: `'${entryId}' isn't a native session of '${sessionName}' on this node.` }, 409);
+  if (!ref.nativeId || (ref.runtime !== "claude-code" && ref.runtime !== "codex")) {
+    return c.json({ error: "unsupported_runtime", message: `No native record is read for that session of '${sessionName}' (${ref.runtime ?? "unknown runtime"}${ref.nativeId ? "" : ", no native id recorded"}).` }, 409);
+  }
+  if (ref.record === "absent") return c.json({ error: "record_gone", message: `That session's native record is no longer in the seat's ${ref.runtime} home.` }, 404);
+  if (ref.record === "unknown" || ref.record === null) return c.json({ error: "record_unreadable", message: `That session's native record couldn't be looked for in the seat's ${ref.runtime} home.` }, 409);
+  const sinceRaw = c.req.query("sinceBytes");
+  const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
+  if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
+    return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
+  }
+  try {
+    return serveNativeRecord(c, { fs, path: ref.record, generation: `session:${entryId}`, sessionId: ref.nativeId, runtime: ref.runtime,
+      since, sinceRaw, checkIdentity: true, mismatchCode: "record_identity_mismatch", receipt: { session: entryId } });
+  } catch (err) {
+    return c.json({ error: "record_unreadable", message: `That session's record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
+  }
+};
+sessionAdminRoutes.get("/:sessionName/generation-record-session", terminalAuthGuard(), earlierSessionRecord);
 sessionAdminRoutes.get("/:sessionName/generation-record", terminalAuthGuard(), generationRecord);
 sessionAdminRoutes.get("/:sessionName/generation-record-expected", terminalAuthGuard(), generationRecord);

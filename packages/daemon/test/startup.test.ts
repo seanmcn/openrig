@@ -1,5 +1,13 @@
-import { execFileSync } from "node:child_process";
-import type { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { ulid } from "ulid";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { execFileSync, spawn } from "node:child_process";
+import { serve } from "@hono/node-server";
+import { communityHarnessesDir } from "../src/domain/community-harness-presets.js";
+import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../src/domain/telemetry-state-paths.js";
+import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
+import { collectorCommandScriptPath } from "../src/domain/claude-owned-settings.js";
+import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
 import { resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import fs from "node:fs";
@@ -8,20 +16,17 @@ import path from "node:path";
 import { collectAllowlistedProviderAuthEnv, createDaemon } from "../src/startup.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { bindingsSessionsSchema } from "../src/db/migrations/002_bindings_sessions.js";
-import { eventsSchema } from "../src/db/migrations/003_events.js";
-import { nodeSpecFieldsSchema } from "../src/db/migrations/007_node_spec_fields.js";
-import { checkpointsSchema } from "../src/db/migrations/005_checkpoints.js";
-import { agentspecRebootSchema } from "../src/db/migrations/014_agentspec_reboot.js";
-import { RigRepository } from "../src/domain/rig-repository.js";
-import { SessionRegistry } from "../src/domain/session-registry.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import type { CmuxTransportFactory } from "../src/adapters/cmux.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
 import { DEFAULT_SYSTEM_WORLD_MANIFEST } from "../src/domain/system-world.js";
+import { ActivityGrantStore } from "../src/domain/activity-grants.js";
+import { piSeatPaths } from "../src/adapters/pi-runner-protocol.js";
+import type { OmpResumeAdapter } from "../src/adapters/omp-resume.js";
+import { OPENRIG_HOME } from "../src/openrig-compat.js";
+import * as codexActivityRelay from "../src/adapters/codex-activity-relay.js";
 
 const startupDnsFixture = vi.hoisted(() => ({
   discoveredNames: [] as string[],
@@ -81,24 +86,245 @@ function captureLaunchConfig() {
   };
 }
 
-function seedDbWithStaleSessions(dbPath: string, rigs: { rigName: string; logicalId: string; sessionName: string }[]) {
+async function expectManagedCollectorLaunch(
+  deps: Awaited<ReturnType<typeof createDaemon>>["deps"],
+  cwd: string,
+  nodeId: string,
+  session: string,
+) {
+  const adapter = deps.runtimeAdapters?.["claude-code"];
+  if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
+  const binding = {
+    id: "collector-binding", nodeId, cwd, tmuxSession: session, updatedAt: "",
+    tmuxPane: null, tmuxWindow: null, cmuxWorkspace: null, cmuxSurface: null,
+  };
+  const projectSettings = path.join(cwd, ".claude", "settings.local.json");
+  const original = fs.readFileSync(projectSettings, "utf8");
+  expect((await adapter.deliverStartup([], binding)).failed).toEqual([]);
+  expect(fs.readFileSync(projectSettings, "utf8")).toBe(original);
+  expect(fs.existsSync(path.join(cwd, ".openrig", "context-collector.cjs"))).toBe(true);
+
+  const paneEnv: Record<string, string> = {
+    OPENRIG_NODE_ID: nodeId,
+    OPENRIG_SESSION_NAME: session,
+    CLAUDE_CONFIG_DIR: path.join(path.dirname(cwd), "account"),
+  };
+  vi.spyOn(deps.tmuxAdapter, "getPaneCommand").mockResolvedValue("sh");
+  vi.spyOn(deps.tmuxAdapter, "getSessionEnv").mockImplementation(async (_session, key) => paneEnv[key]);
+  let argv: string[] = [];
+  vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_session, command) => {
+    // The stand-in Claude prints exactly the arguments it receives from the pane shell.
+    argv = execFileSync("/bin/sh", ["-c", `claude() { printf '%s\\0' "$@"; }\n${command}`],
+      { cwd, env: { HOME: cwd, PATH: "/usr/bin:/bin" }, encoding: "utf8" }).split("\0");
+    return { ok: true };
+  });
+  expect(await adapter.launchHarness(binding, { name: session })).toMatchObject({ ok: true });
+  const flagIndex = argv.lastIndexOf("--settings");
+  expect(flagIndex).toBeGreaterThanOrEqual(0);
+  const settingsArg = argv[flagIndex + 1];
+  if (!settingsArg) throw new Error("Claude received --settings without a value");
+  const settings = JSON.parse(settingsArg.trimStart().startsWith("{")
+    ? settingsArg
+    : fs.readFileSync(path.resolve(cwd, settingsArg), "utf8"));
+  expect(collectorCommandScriptPath(settings.statusLine.command)).toBe(contextCollectorPath(OPENRIG_HOME));
+}
+
+function seedDbWithStaleSessions(dbPath: string, rigs: { rigName: string; logicalId: string; sessionName: string }[]): void {
   const db = createDb(dbPath);
-  migrate(db, [coreSchema, bindingsSessionsSchema, eventsSchema, nodeSpecFieldsSchema, checkpointsSchema, agentspecRebootSchema]);
-  const rigRepo = new RigRepository(db);
-  const sessionRegistry = new SessionRegistry(db);
-
+  const beforeResume = ALL_MIGRATIONS.findIndex(migration => migration.name === "006_resume_metadata.sql");
+  if (beforeResume < 0) throw new Error("old-schema fixture lost its migration boundary");
+  migrate(db, ALL_MIGRATIONS.slice(0, beforeResume));
+  expect(db.prepare("PRAGMA table_info(sessions)").all().some((column: any) => column.name === "restore_policy")).toBe(false);
+  // Current repositories require migrated schemas. These rows belong to the old installation; createDaemon upgrades them.
   for (const r of rigs) {
-    const rig = rigRepo.createRig(r.rigName);
-    const node = rigRepo.addNode(rig.id, r.logicalId);
-    const session = sessionRegistry.registerSession(node.id, r.sessionName);
-    // Seed the old schema directly; createDaemon must apply newer migrations.
-    db.prepare("UPDATE sessions SET status = 'running', last_seen_at = datetime('now') WHERE id = ?").run(session.id);
+    const rigId = ulid(), nodeId = ulid();
+    db.prepare("INSERT INTO rigs (id,name) VALUES (?,?)").run(rigId, r.rigName);
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id) VALUES (?,?,?)").run(nodeId, rigId, r.logicalId);
+    db.prepare("INSERT INTO sessions (id,node_id,session_name,status,last_seen_at) VALUES (?,?,?,'running',datetime('now'))").run(ulid(), nodeId, r.sessionName);
   }
-
   db.close();
 }
 
 describe("createDaemon startup composition", () => {
+  it.each([["omp", 0], ["adoption-rpc", 2]] as const)("the production %s/%i launch consumes private authority and native input through real SSE/RPC", async (runtime, runner) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-rpc-input-")), bin = path.join(root, "bin"), log = path.join(root, "native.log");
+    fs.mkdirSync(bin);
+    const seat = "worker@adoption-input", stateRoot = path.join(OPENRIG_HOME, "state", runtime === "omp" ? "omp" : "pi"), paths = piSeatPaths(stateRoot, seat);
+    const preset = path.join(communityHarnessesDir(), "adoption-rpc.yaml");
+    if (runner === 2) {
+      fs.mkdirSync(path.dirname(preset), { recursive: true });
+      fs.writeFileSync(preset, "format: 1\nname: adoption-rpc\ncommand: adoption-rpc\nmaintainer: fixture\nlimits: []\nprotocol: pi-rpc\n");
+    }
+    fs.writeFileSync(path.join(bin, "tmux"), `#!${process.execPath}
+if(process.argv[2]==="show-environment")console.log(process.env.FIXTURE_KEY+"="+process.env.FIXTURE_GRANT);
+`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, runtime), `#!${process.execPath}
+const fs=require('node:fs'),path=require('node:path'),send=x=>console.log(JSON.stringify(x)),log=x=>fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(x)+'\\n');
+const dir=process.argv[process.argv.indexOf('--session-dir')+1],file=path.join(dir,'native.jsonl');fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(file,'history');
+log({childToken:!!process.env.OPENRIG_ACTIVITY_HOOK_TOKEN,childRun:!!process.env.OPENRIG_RUN_ID,childTransfer:!!process.env.FIXTURE_GRANT,provider:process.env.ANTHROPIC_API_KEY??process.env.OPENROUTER_API_KEY,providerCount:Number(!!process.env.ANTHROPIC_API_KEY)+Number(!!process.env.OPENROUTER_API_KEY),node:process.env.OPENRIG_NODE_ID,url:process.env.OPENRIG_URL,args:process.argv.slice(2)});
+let busy=false;send({type:'ready'});require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const c=JSON.parse(line);log(c);
+if(c.type==='get_state')return send({type:'response',id:c.id,success:true,data:{sessionFile:file,sessionId:'native-fixture',isStreaming:busy,pendingMessageCount:0}});
+if(c.type==='get_entries')return send({type:'response',id:c.id,success:true,data:{entries:[]}});if(c.type!=='prompt')return;
+if(c.message==='REFUSE')return send({type:'response',id:c.id,command:'prompt',success:false,error:'fixture refusal'});
+send({type:'response',id:c.id,command:'prompt',success:true,data:c.message==='LOCAL'?{agentInvoked:false}:{}});if(c.message==='LOCAL'||busy)return;
+busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agent_end',isTerminal:true});},500);
+});
+`, { mode: 0o755 });
+    let daemon: Awaited<ReturnType<typeof createDaemon>> | undefined, server: ReturnType<typeof serve> | undefined;
+    const children: ReturnType<typeof spawn>[] = []; let output = "", lostAck = false, lostResult = false, hellos = 0;
+    const savedUrl = process.env.OPENRIG_URL;
+    try {
+      // Production startup selects a compiled sibling runner; source-mode startup cannot launch that JS path.
+      const { createDaemon: createBuiltDaemon } = await import("../dist/startup.js");
+      const { seatAdapter: resolveAdapter } = await import("../dist/adapters/community-harness-runtime-adapter.js");
+      server = serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+        const body = request.method === "POST" && new URL(request.url).pathname === "/api/activity/runner-channel" ? await request.clone().json() as { type: string } : null;
+        if (body?.type === "hello") hellos += 1;
+        const response = await daemon!.app.fetch(request);
+        if (body?.type === "ack" && !lostAck) { lostAck = true; return new Response(null, { status: 503 }); }
+        if (body?.type === "result" && !lostResult) { lostResult = true; return new Response(null, { status: 503 }); }
+        return response;
+      } });
+      await new Promise<void>(resolve => server!.once("listening", resolve));
+      const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      process.env.OPENRIG_URL = url;
+      daemon = await createBuiltDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+      const { db, deps } = daemon;
+      const rig = deps.rigRepo.createRig("adoption-input"), node = deps.rigRepo.addNode(rig.id, "worker", { runtime, cwd: root });
+      const row = deps.sessionRegistry.registerSession(node.id, seat);
+      db.prepare("INSERT INTO bindings (id,node_id,tmux_session,tmux_pane) VALUES ('input-binding',?,?,'%1')").run(node.id, seat);
+      const privateEnv = new Map<string, string>(), issuedTokens: string[] = [];
+      vi.spyOn(deps.tmuxAdapter, "getPanePid").mockResolvedValue(101);
+      vi.spyOn(deps.tmuxAdapter, "getPaneCommand").mockResolvedValue("node");
+      vi.spyOn(deps.tmuxAdapter, "getSessionEnv").mockImplementation(async (_seat, key) => ({ OPENRIG_NODE_ID: node.id, OPENRIG_SESSION_NAME: seat, OPENRIG_RUNTIME: runtime, OPENRIG_URL: url }[key]));
+      vi.spyOn(deps.tmuxAdapter, "setSessionEnv").mockImplementation(async (_seat, key, value) => { privateEnv.set(key, value); if (key.startsWith("OPENRIG_RUN_GRANT_")) issuedTokens.push(value); });
+      vi.spyOn(deps.tmuxAdapter, "unsetSessionEnv").mockImplementation(async (_seat, key) => { privateEnv.delete(key); });
+      vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_seat, command) => {
+        const [key, token] = [...privateEnv][0]!;
+        expect(command).not.toContain(token);
+        // Its own process group, as a pane's shell has: the runner the command starts, and the runner's agent, join it, so the
+        // test's end stops them all, not only this shell.
+        const child = spawn("/bin/sh", ["-c", command], { cwd: root, stdio: ["pipe", "pipe", "pipe"], detached: true, env: {
+          PATH: `${bin}:${process.env.PATH}`, HOME: root, OPENRIG_HOME, OPENRIG_URL: url, OPENRIG_NODE_ID: node.id, OPENRIG_SESSION_NAME: seat,
+          OPENRIG_RUNTIME: runtime, ANTHROPIC_API_KEY: "fixture-omp-provider", OPENROUTER_API_KEY: "fixture-rpc-provider", FIXTURE_KEY: key, FIXTURE_GRANT: token } });
+        child.stdout!.on("data", chunk => { output += String(chunk); }); child.stderr!.on("data", chunk => { output += String(chunk); }); children.push(child);
+        return { ok: true };
+      });
+      const binding = { ...deps.sessionRegistry.getBindingForNode(node.id)!, cwd: root, model: runtime === "omp" ? "anthropic/fixture" : "openrouter/fixture" };
+      expect(await resolveAdapter(deps.runtimeAdapters, runtime, runner === 2 ? runtime : null)!.launchHarness(binding, { name: seat }), output).toMatchObject({ ok: true });
+      const channel = deps.runnerChannel!, outbox = deps.outboxHandler!, transport = deps.sessionTransport!;
+      await vi.waitFor(() => expect(channel.capable(node.id, "input"), output).toBe(true), { timeout: 7000 });
+      expect(channel.capable(node.id, "wake")).toBe(false); expect(channel.capable(node.id, "cancel")).toBe(false);
+      expect(db.prepare("SELECT agent_app,agent_runner,resume_type FROM sessions WHERE id=?").get(row.id))
+        .toMatchObject({ agent_app: runner === 0 ? null : runtime, agent_runner: runner === 0 ? null : 2 });
+      await vi.waitFor(() => expect(db.prepare("SELECT resume_type FROM sessions WHERE id=?").get(row.id))
+        .toEqual({ resume_type: runner === 0 ? "omp_session_file" : "community:adoption-rpc" }));
+      db.prepare("UPDATE nodes SET input_route='native' WHERE id=?").run(node.id);
+      const prompts = () => fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(entry => entry.type === "prompt").map(entry => entry.message);
+      for (const text of ["LOCAL", "SLOW", "BUSY", "REFUSE"]) {
+        await transport.send(seat, text, { deliveryId: text, actorSession: "sender" });
+        await vi.waitFor(() => expect(outbox.runnerReceipt(text)?.stage, output).toBe(text === "REFUSE" ? "rejected" : "completed"), { timeout: 7000 });
+      }
+      await transport.send(seat, "BUSY", { deliveryId: "BUSY", actorSession: "sender" });
+      expect(prompts()).toEqual(["LOCAL", "SLOW", "BUSY", "REFUSE"]);
+      expect(lostAck && lostResult).toBe(true);
+      const beforeReconnect = hellos;
+      server.closeAllConnections();
+      await vi.waitFor(() => { expect(hellos).toBeGreaterThan(beforeReconnect); expect(channel.capable(node.id, "input"), output).toBe(true); }, { timeout: 7000 });
+      await transport.send(seat, "BUSY", { deliveryId: "BUSY", actorSession: "sender" });
+      expect(prompts()).toEqual(["LOCAL", "SLOW", "BUSY", "REFUSE"]);
+      const native = JSON.parse(fs.readFileSync(log, "utf8").split("\n")[0]!);
+      expect(native).toMatchObject({ childToken: false, childRun: false, childTransfer: false, provider: runtime === "omp" ? "fixture-omp-provider" : "fixture-rpc-provider", providerCount: 1, node: node.id, url });
+      if (runtime === "omp") expect(native.args).toContain("--approval-mode");
+      expect(issuedTokens.length).toBeGreaterThan(0);
+      const observedOutput = output + fs.readFileSync(log, "utf8");
+      for (const token of issuedTokens) expect(observedOutput.includes(token)).toBe(false);
+    } finally {
+      // The whole group, whether or not the shell is still running: a runner it started outlives it otherwise.
+      for (const child of children) {
+        const exited = child.exitCode === null && child.signalCode === null ? new Promise(resolve => child.once("exit", resolve)) : null;
+        try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
+        await exited;
+      }
+      server?.closeAllConnections(); server?.close(); daemon?.eventLoopMonitor.stop(); daemon?.contextMonitor.stop(); daemon?.deps.seatActivityService?.stop(); daemon?.db.close();
+      if (savedUrl === undefined) delete process.env.OPENRIG_URL; else process.env.OPENRIG_URL = savedUrl;
+      if (runner === 2) fs.rmSync(preset, { force: true }); fs.rmSync(paths.seatRoot, { recursive: true, force: true }); fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+  it("selects the native OMP launcher only for an omp-tui member", async () => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    try {
+      const { deps } = daemon;
+      const rig = deps.rigRepo.createRig("omp-mode-selection");
+      const node = deps.rigRepo.addNode(rig.id, "worker", { runtime: "omp-tui", cwd: OPENRIG_HOME });
+      const session = "worker@omp-mode-selection";
+      deps.sessionRegistry.registerSession(node.id, session);
+      const paths = piSeatPaths(path.join(OPENRIG_HOME, "state", "omp-tui"), session);
+      const send = vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_seat, command) => {
+        expect(command).toContain("'--approval-mode' 'always-ask'");
+        expect(command).toContain("openrig-seat.js");
+        expect(command).not.toContain("pi-runner");
+        const { launchId } = JSON.parse(fs.readFileSync(paths.runnerStatePath, "utf8"));
+        const file = path.join(paths.sessionsDir, "session.jsonl");
+        fs.writeFileSync(file, "history");
+        fs.writeFileSync(paths.runnerStatePath, JSON.stringify({ launchId, ready: true, sessionFile: file, updatedAt: "t" }));
+        return { ok: true };
+      });
+      const adapter = deps.runtimeAdapters!["omp-tui"]!;
+      expect(deps.runtimeAdapters!.omp!.runtime).toBe("omp");
+      const binding = { nodeId: node.id, tmuxSession: session, cwd: OPENRIG_HOME } as import("../src/domain/runtime-adapter.js").NodeBinding;
+      expect(await adapter.launchHarness(binding, { name: session })).toMatchObject({ ok: true, resumeType: "omp_tui_session_file" });
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); daemon.deps.seatActivityService?.stop(); daemon.db.close();
+    }
+  });
+
+  it("the assembled OMP launch and direct resume issue distinct private builtin0 run grants", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-omp-authority-"));
+    const seat = "worker@omp-authority";
+    const paths = piSeatPaths(path.join(OPENRIG_HOME, "state", "omp"), seat);
+    let daemon: Awaited<ReturnType<typeof createDaemon>> | undefined;
+    try {
+      daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+      const { db, deps } = daemon, grants = new ActivityGrantStore(db);
+      const rig = deps.rigRepo.createRig("omp-authority"), node = deps.rigRepo.addNode(rig.id, "worker", { runtime: "omp", cwd: root });
+      const row = deps.sessionRegistry.registerSession(node.id, seat);
+      db.prepare("INSERT INTO bindings (id,node_id,tmux_session,tmux_pane) VALUES ('omp-binding',?,?,'%1')").run(node.id, seat);
+      const token = path.join(paths.sessionsDir, "history.jsonl");
+      const privateEnv = new Map<string, string>();
+      vi.spyOn(deps.tmuxAdapter, "getPanePid").mockResolvedValue(101);
+      vi.spyOn(deps.tmuxAdapter, "setSessionEnv").mockImplementation(async (_seat, key, value) => { privateEnv.set(key, value); });
+      vi.spyOn(deps.tmuxAdapter, "unsetSessionEnv").mockImplementation(async (_seat, key) => { privateEnv.delete(key); });
+      const send = vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_seat, command) => {
+        const issued = db.prepare("SELECT run_id FROM activity_grants WHERE node_id=? AND revoked_at IS NULL AND activated_at IS NULL ORDER BY grant_id DESC LIMIT 1").get(node.id) as { run_id: string } | undefined;
+        expect(issued).toBeDefined();
+        expect(privateEnv.size).toBeGreaterThan(0);
+        for (const secret of privateEnv.values()) expect(command).not.toContain(secret);
+        fs.mkdirSync(paths.sessionsDir, { recursive: true }); fs.writeFileSync(token, "history");
+        fs.writeFileSync(paths.runnerStatePath, JSON.stringify({ ready: true, launchId: issued!.run_id, sessionFile: token, updatedAt: "t" }));
+        return { ok: true };
+      });
+      const binding = { ...deps.sessionRegistry.getBindingForNode(node.id)!, cwd: root };
+      expect(await deps.runtimeAdapters!.omp!.launchHarness(binding, { name: seat })).toMatchObject({ ok: true, resumeType: "omp_session_file" });
+      const first = grants.activeForNode(node.id)!;
+      expect(first).toMatchObject({ sessionId: row.id, binding: { runtime: "omp", runner: 0, pane: "%1", panePid: 101 } });
+      expect(grants.standing(first.grantId)).toBe("current");
+      const resume = (deps.restoreOrchestrator as unknown as { ompResume: OmpResumeAdapter }).ompResume;
+      expect(await resume.resume(seat, "omp_session_file", token, root)).toMatchObject({ ok: true });
+      const second = grants.activeForNode(node.id)!;
+      expect(second.runId).not.toBe(first.runId);
+      expect(grants.standing(first.grantId)).toBe("revoked");
+      expect(grants.standing(second.grantId)).toBe("current");
+      expect(db.prepare("SELECT agent_app,agent_runner FROM sessions WHERE id=?").get(row.id)).toEqual({ agent_app: null, agent_runner: null });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(db.prepare("SELECT COUNT(*) AS n FROM activity_grants WHERE node_id=?").get(node.id)).toEqual({ n: 2 });
+    } finally {
+      daemon?.eventLoopMonitor.stop(); daemon?.contextMonitor.stop(); daemon?.deps.seatActivityService?.stop(); daemon?.db.close();
+      fs.rmSync(paths.seatRoot, { recursive: true, force: true }); fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
   // V0.3.1 slice 05 kernel-rig-as-default — startup tests construct
   // the daemon without booting the kernel rig. The kernel-boot path
   // is exercised separately in kernel-boot.test.ts (unit) +
@@ -251,13 +477,18 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     };
     const { db, deps } = await createDaemon({ cmuxFactory, tmuxExec: async () => "" });
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "startup-collector-wiring-"));
+    fs.rmSync(contextCollectorPath(OPENRIG_HOME), { force: true });
     const copy = vi.spyOn(fs, "copyFileSync");
     const rename = vi.spyOn(fs, "renameSync");
     try {
       const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
+      const dest = contextCollectorPath(OPENRIG_HOME);
       adapter.ensureContextCollector({ cwd });
       adapter.ensureContextCollector({ cwd });
-      const dest = path.join(cwd, ".openrig/context-collector.cjs");
+      expect(rename).toHaveBeenCalledTimes(1);
+      // An identical instance copy is left alone; removing it makes a later poll stage a fresh copy.
+      fs.rmSync(dest);
+      adapter.ensureContextCollector({ cwd });
       expect(rename).toHaveBeenCalledTimes(2);
       expect(rename).toHaveBeenCalledWith(expect.any(String), dest);
       expect(copy).toHaveBeenCalledTimes(2);
@@ -265,6 +496,314 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       expect(fs.readFileSync(dest, "utf8")).toBe(fs.readFileSync(copy.mock.calls[0]![0], "utf8"));
     } finally {
       copy.mockRestore(); rename.mockRestore(); db.close(); fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it.each([
+    ["saved cwd", true],
+    ["latest launched cwd", true],
+    ["archived running seat", true],
+    ["single agent resolved cwd", false],
+    ["archived stopped seat", false],
+    ["other runtime", false],
+    ["older launched cwd", false],
+    ["missing other collector", false],
+  ] as const)("guards legacy collector migration using the production seat inventory: %s", async (kind, keep) => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-shared-collector-"));
+    let prepare: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      const cwd = path.join(root, "first"), otherCwd = path.join(root, "second"), elsewhere = path.join(root, "elsewhere");
+      fs.mkdirSync(path.join(cwd, ".openrig"), { recursive: true });
+      fs.mkdirSync(path.join(cwd, ".claude"));
+      fs.mkdirSync(path.join(otherCwd, ".claude"), { recursive: true });
+      if (kind !== "missing other collector") fs.symlinkSync(path.join(cwd, ".openrig"), path.join(otherCwd, ".openrig"), "dir");
+      const legacy = path.join(cwd, ".openrig", "context-collector.cjs");
+      fs.writeFileSync(legacy, "// older shared collector\n");
+      const settingsPath = path.join(cwd, ".claude", "settings.local.json");
+      fs.writeFileSync(settingsPath, JSON.stringify({ statusLine: {
+        type: "command", command: managedClaudeNodeCommand("node", legacy, "/context"),
+      } }));
+      const otherSettings = path.join(otherCwd, ".claude", "settings.local.json");
+      const otherText = JSON.stringify({ statusLine: { type: "command", command:
+        managedClaudeNodeCommand("node", path.join(otherCwd, ".openrig", "context-collector.cjs"), "/context") } });
+      fs.writeFileSync(otherSettings, otherText);
+
+      const rig = deps.rigRepo.createRig(`collector-${kind.replaceAll(" ", "-")}`);
+      const migrating = deps.rigRepo.addNode(rig.id, "first", { runtime: "claude-code", cwd });
+      deps.sessionRegistry.registerSession(migrating.id, `first@${rig.name}`, "initial", undefined, { launchedCwd: `${cwd}/.` });
+      const otherRig = deps.rigRepo.createRig(`other-${kind.replaceAll(" ", "-")}`);
+      const launched = kind === "latest launched cwd" || kind === "older launched cwd";
+      const savedCwd = launched ? elsewhere : otherCwd;
+      if (kind !== "single agent resolved cwd") {
+        const other = deps.rigRepo.addNode(otherRig.id, "second", { runtime: kind === "other runtime" ? "codex" : "claude-code", cwd: savedCwd });
+        if (launched || kind.startsWith("archived")) {
+          const session = deps.sessionRegistry.registerSession(other.id, `second@${otherRig.name}`, "initial", undefined, { launchedCwd: launched ? otherCwd : savedCwd });
+          db.prepare("UPDATE sessions SET status = ?, created_at = '2026-01-01' WHERE id = ?")
+            .run(kind === "archived stopped seat" ? "stopped" : "running", session.id);
+          if (kind === "older launched cwd") {
+            const latest = deps.sessionRegistry.registerSession(other.id, `latest@${otherRig.name}`, "initial", undefined, { launchedCwd: elsewhere });
+            db.prepare("UPDATE sessions SET created_at = '2026-01-02' WHERE id = ?").run(latest.id);
+          }
+        }
+      }
+      if (kind.startsWith("archived")) deps.rigRepo.archiveRig(otherRig.id);
+
+      prepare = vi.spyOn(db, "prepare");
+      const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
+      adapter.ensureContextCollector({ nodeId: migrating.id, cwd });
+
+      expect(collectorCommandScriptPath(JSON.parse(fs.readFileSync(settingsPath, "utf8")).statusLine.command)).toBe(contextCollectorPath(OPENRIG_HOME));
+      expect(fs.existsSync(legacy)).toBe(keep);
+      expect(fs.readFileSync(otherSettings, "utf8")).toBe(otherText);
+      if (keep) expect(fs.readFileSync(path.join(otherCwd, ".openrig", "context-collector.cjs"), "utf8")).toBe("// older shared collector\n");
+
+      prepare.mockClear();
+      adapter.ensureContextCollector({ nodeId: migrating.id, cwd });
+      expect(prepare).not.toHaveBeenCalled(); // Repointed settings do not query the inventory on each poll.
+    } finally {
+      prepare?.mockRestore();
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it("keeps a project collector until the last live adopted session has stopped, including an older claim on the launching node", async () => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "startup-adopted-collector-"));
+    try {
+      const rig = deps.rigRepo.createRig("collector-claims");
+      const node = deps.rigRepo.addNode(rig.id, "launch", { runtime: "claude-code", cwd });
+      const other = deps.rigRepo.addNode(rig.id, "other", { runtime: "claude-code", cwd });
+      const first = deps.sessionRegistry.registerClaimedSession(node.id, "adopted");
+      const second = deps.sessionRegistry.registerClaimedSession(other.id, "also-adopted");
+      const newer = deps.sessionRegistry.registerSession(node.id, "pod-launch@collector-claims");
+      deps.sessionRegistry.updateStatus(newer.id, "running");
+      const settings = path.join(cwd, ".claude", "settings.local.json");
+      fs.mkdirSync(path.dirname(settings));
+      const original = { statusLine: { type: "command", command:
+        managedClaudeNodeCommand("node", contextCollectorPath(OPENRIG_HOME), "/context", "/provider") }, env: { KEEP: "yes" } };
+      fs.writeFileSync(settings, JSON.stringify(original));
+      const adapter = deps.runtimeAdapters?.["claude-code"];
+      if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
+      const migrate = () => {
+        const warnings: string[] = [];
+        adapter.prepareLegacyLaunchSettingsCleanup(cwd, node.id, warnings, newer.sessionName)?.apply();
+        expect(warnings).toEqual([]);
+        return JSON.parse(fs.readFileSync(settings, "utf8"));
+      };
+
+      deps.sessionRegistry.updateStatus(second.id, "idle");
+      deps.sessionRegistry.updateStatus(first.id, "exited");
+      expect(migrate()).toEqual(original);
+      deps.sessionRegistry.updateStatus(second.id, "detached");
+      for (const status of ["running", "idle", "unknown"]) {
+        deps.sessionRegistry.updateStatus(first.id, status);
+        expect(migrate()).toEqual(original);
+      }
+      deps.sessionRegistry.updateStatus(first.id, "superseded");
+      expect(migrate()).toEqual({ env: original.env });
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it.each([
+    ["project", "saved cwd"], ["project", "latest launched cwd"],
+    ["project", "older session on launching node"],
+    ["plain", "saved cwd"], ["throttled", "saved cwd"],
+    ["plain", "latest launched cwd"], ["throttled", "latest launched cwd"],
+  ] as const)("keeps a sibling's %s collector and project relay in the same folder via its %s", async (kind, folderSource) => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-same-folder-collector-"));
+    try {
+      const cwd = path.join(root, "repo"), contextDir = contextUsageDirectory(OPENRIG_HOME);
+      const legacy = path.join(cwd, ".openrig", "context-collector.cjs");
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      fs.mkdirSync(path.join(cwd, ".claude"));
+      fs.mkdirSync(contextDir, { recursive: true });
+      fs.copyFileSync(path.join(import.meta.dirname, "../assets/claude-statusline-context.cjs"), legacy);
+      const settingsPath = path.join(cwd, ".claude", "settings.local.json");
+      const script = kind === "project" ? contextCollectorPath(OPENRIG_HOME) : legacy;
+      const plain = managedClaudeNodeCommand(process.execPath, script, contextDir, providerUsageDirectory(OPENRIG_HOME));
+      const relay = claudeActivityRelayPath(OPENRIG_HOME);
+      fs.mkdirSync(path.dirname(relay), { recursive: true });
+      fs.copyFileSync(path.join(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), relay);
+      const relayHook = { type: "command", command: managedClaudeNodeCommand(process.execPath, relay) };
+      const userHook = { type: "command", command: "my-hook" };
+      const original = { statusLine: { type: "command", command: plain }, env: { KEEP: "yes" },
+        hooks: { PreToolUse: [{ hooks: [relayHook, userHook] }] } };
+      fs.writeFileSync(settingsPath, JSON.stringify(original));
+      const rig = deps.rigRepo.createRig(`same-folder-${kind}-${folderSource.replaceAll(" ", "-")}`);
+      const migrating = deps.rigRepo.addNode(rig.id, "first", { runtime: "claude-code", cwd });
+      const other = folderSource === "older session on launching node" ? migrating : deps.rigRepo.addNode(rig.id, "second", { runtime: "claude-code",
+        cwd: folderSource === "saved cwd" ? `${cwd}/.` : path.join(root, "elsewhere") });
+      const otherSession = `second@${rig.name}`;
+      const sibling = deps.sessionRegistry.registerSession(other.id, otherSession, "initial", undefined,
+        folderSource === "latest launched cwd" ? { launchedCwd: `${cwd}/.` } : undefined);
+      deps.sessionRegistry.updateStatus(sibling.id, "running");
+      deps.sessionRegistry.registerSession(migrating.id, `first@${rig.name}`);
+      // An unthrottled main-style launch gets its collector solely from project settings.
+      // Earlier launches can also carry the plain command or its throttle wrapper in --settings.
+      const launchCommand = {
+        project: undefined,
+        plain,
+        throttled: throttledCollectorCommand({ collectorCommand: plain, contextDir, sessionName: otherSession, seconds: 30 }),
+      }[kind];
+      await expectManagedCollectorLaunch(deps, cwd, migrating.id, `first@${rig.name}`);
+      const projectSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+      expect(projectSettings).toEqual(original);
+      if (kind === "project" && folderSource === "saved cwd") {
+        // Deliver an event through B's effective project hook after A's launch.
+        const delivered: unknown[] = [];
+        const server = serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+          if (new URL(request.url).pathname === "/api/activity/hooks") delivered.push(await request.json());
+          return new Response(null, { status: 204 });
+        } });
+        try {
+          await new Promise<void>(resolve => server.once("listening", resolve));
+          const address = server.address();
+          if (!address || typeof address === "string") throw new Error("missing relay receiver port");
+          const child = spawn("/bin/sh", ["-c", projectSettings.hooks.PreToolUse[0].hooks[0].command], { cwd, env: {
+            HOME: root, OPENRIG_HOME, OPENRIG_URL: `http://127.0.0.1:${address.port}`,
+            OPENRIG_ACTIVITY_HOOK_TOKEN: "fixture", OPENRIG_RUNTIME: "claude-code", OPENRIG_SESSION_NAME: otherSession,
+          } });
+          child.stdin.end(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Read" }));
+          expect(await new Promise<number | null>((resolve, reject) => child.once("error", reject).once("close", resolve))).toBe(0);
+          expect(delivered).toEqual([expect.objectContaining({ sessionName: otherSession, hookEvent: "PreToolUse" })]);
+        } finally {
+          server.close();
+        }
+      }
+      expect(fs.existsSync(legacy)).toBe(true);
+      expect(fs.existsSync(path.dirname(legacy))).toBe(true);
+      const oldCommand = launchCommand ?? projectSettings.statusLine.command;
+      expect(collectorCommandScriptPath(oldCommand)).toBe(script);
+      // Run B's effective command and read the fresh sample after A migrates.
+      execFileSync("/bin/sh", ["-c", oldCommand], { cwd, input: JSON.stringify({ session_id: "sibling-native",
+        session_name: otherSession, context_window: { used_percentage: 67 } }) });
+      expect(JSON.parse(fs.readFileSync(path.join(contextDir, `${otherSession}.json`), "utf8")).context_window.used_percentage).toBe(67);
+      deps.sessionRegistry.updateStatus(sibling.id, "exited");
+      await expectManagedCollectorLaunch(deps, cwd, migrating.id, `first@${rig.name}`);
+      expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
+        env: original.env, hooks: { PreToolUse: [{ hooks: [userHook] }] },
+      });
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it.each([
+    ["target vanishes", true], ["other collector vanishes", false],
+    ["other collector EACCES", true], ["other collector EIO", true], ["other collector ELOOP", true],
+    ["target inode zero", true], ["other collector inode zero", true],
+  ] as const)("keeps provisioning and launch best-effort when the sharing check's %s", async (kind, keep) => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-collector-race-"));
+    const cwd = path.join(root, "first"), otherCwd = path.join(root, "second");
+    const legacy = path.join(cwd, ".openrig", "context-collector.cjs");
+    const otherLegacy = path.join(otherCwd, ".openrig", "context-collector.cjs");
+    const statSync = fs.statSync;
+    let stat: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      fs.mkdirSync(path.join(cwd, ".claude"));
+      fs.mkdirSync(otherCwd);
+      fs.symlinkSync(path.dirname(legacy), path.join(otherCwd, ".openrig"), "dir");
+      fs.writeFileSync(legacy, "// older collector\n");
+      const settingsPath = path.join(cwd, ".claude", "settings.local.json");
+      fs.writeFileSync(settingsPath, JSON.stringify({ statusLine: {
+        type: "command", command: managedClaudeNodeCommand("node", legacy, "/context"),
+      }, env: { KEEP: "yes" } }));
+      const rig = deps.rigRepo.createRig(`collector-race-${kind.replaceAll(" ", "-")}`);
+      const migrating = deps.rigRepo.addNode(rig.id, "first", { runtime: "claude-code", cwd });
+      deps.rigRepo.addNode(rig.id, "second", { runtime: "claude-code", cwd: otherCwd });
+      // Model ENOENT between cleanup's lstat and the inventory's stat, or while following the other seat's link.
+      stat = vi.spyOn(fs, "statSync").mockImplementation((target, options) => {
+        if (kind.endsWith("vanishes") && target === (kind === "target vanishes" ? legacy : otherLegacy)) {
+          throw Object.assign(new Error("gone"), { code: "ENOENT" });
+        }
+        if (target === otherLegacy && /EACCES|EIO|ELOOP/.test(kind)) {
+          throw Object.assign(new Error("could not stat other collector"), { code: kind.split(" ").at(-1) });
+        }
+        if (kind.endsWith("inode zero") && target === (kind === "target inode zero" ? legacy : otherLegacy)) {
+          return Object.assign(statSync(target, options), { ino: 0 });
+        }
+        return statSync(target, options);
+      });
+
+      await expectManagedCollectorLaunch(deps, cwd, migrating.id, `first@${rig.name}`);
+      expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({ env: { KEEP: "yes" } });
+      expect(fs.existsSync(legacy)).toBe(keep);
+      expect(fs.existsSync(path.dirname(legacy))).toBe(true);
+      expect(fs.existsSync(path.join(otherCwd, ".openrig"))).toBe(true); // The shared directory is protected too.
+    } finally {
+      stat?.mockRestore();
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  // #3766: an in-place restart runs the launch's telemetry step while the seat's Claude still runs and the stop can still be
+  // refused, so it leaves the project's shared settings and an old collector alone. An ordinary launch then cleans them.
+  it("a restart's command leaves the project's settings and old collector alone; a launch afterwards cleans them", async () => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-restart-keeps-settings-"));
+    try {
+      const cwd = path.join(root, "repo");
+      const legacy = path.join(cwd, ".openrig", "context-collector.cjs");
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      fs.mkdirSync(path.join(cwd, ".claude"));
+      fs.copyFileSync(path.join(import.meta.dirname, "../assets/claude-statusline-context.cjs"), legacy);
+      const settingsPath = path.join(cwd, ".claude", "settings.local.json");
+      const original = JSON.stringify({ statusLine: { type: "command", command: managedClaudeNodeCommand("node", legacy, "/context") }, env: { KEEP: "yes" } });
+      fs.writeFileSync(settingsPath, original);
+      const rig = deps.rigRepo.createRig("restart-keeps-settings");
+      const node = deps.rigRepo.addNode(rig.id, "solo", { runtime: "claude-code", cwd });
+      const session = `solo@${rig.name}`;
+      const adapter = deps.runtimeAdapters?.["claude-code"];
+      if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
+      const binding = { id: "restart-binding", nodeId: node.id, cwd, tmuxSession: session, updatedAt: "",
+        tmuxPane: null, tmuxWindow: null, cmuxWorkspace: null, cmuxSurface: null };
+      const built = await adapter.buildRestartCommand(binding, { resumeToken: "11111111-1111-4111-8111-111111111111",
+        executable: "claude", args: ["--model", "opus"], configDir: path.join(root, "account") });
+      expect(built).toMatchObject({ ok: true });
+      expect(fs.readFileSync(settingsPath, "utf8")).toBe(original);
+      expect(fs.existsSync(legacy)).toBe(true);
+
+      await expectManagedCollectorLaunch(deps, cwd, node.id, session);
+      expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({ env: { KEEP: "yes" } });
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  // #3766: a restart's plan reads the hook bridge selection as a preview, so it doesn't change the launch note the seat's
+  // last launch recorded; the restart's own selection does.
+  it("the restart's plan reads the hook bridge selection without changing the seat's launch note", async () => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    try {
+      const rig = deps.rigRepo.createRig("restart-preview-note");
+      const node = deps.rigRepo.addNode(rig.id, "solo", { runtime: "claude-code", cwd: os.tmpdir() });
+      deps.hookBridge!.setPreference(node.id, true, null, "fixture");
+      const adapter = deps.runtimeAdapters?.["claude-code"];
+      if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
+      const unreadable = path.join(os.tmpdir(), `no-claude-${ulid()}`);
+      expect(await adapter.restartSelections(node.id, unreadable, { preview: true })).toMatchObject({ hookBridge: { on: false } });
+      expect(deps.hookBridge!.status(node.id, null)).not.toHaveProperty("launch");
+      await adapter.restartSelections(node.id, unreadable);
+      expect(deps.hookBridge!.status(node.id, null).launch).toContain("couldn't be read");
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
     }
   }, 30000);
 
@@ -446,16 +985,45 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
 
     expect(canonical.destinationSession).toBe("human-operator@kernel");
     expect(generic.destinationSession).toBe("human@host");
-    await expect(
-      deps.queueRepo.create({
-        sourceSession: "dev-qa@implementation-pair",
-        destinationSession: "driver@phantom-rig",
-        body: "must still reject phantom rigs",
-        nudge: false,
-      }),
-    ).rejects.toThrow(/unknown rig/);
+    const missing = await deps.queueRepo.create({
+      sourceSession: "dev-qa@implementation-pair",
+      destinationSession: "driver@phantom-rig",
+      body: "keep work addressed to a missing rig",
+      nudge: false,
+    });
+    expect(deps.queueRepo.getById(missing.qitemId)?.destinationSession).toBe("driver@phantom-rig");
+    expect(deps.queueRepo.destinationAdvisory(missing.destinationSession)?.status).toBe("missing");
 
     db.close();
+  });
+
+  it("queue status checks pinned recorded/current addresses before absent or archived suffix rigs without registry reads", async () => {
+    const daemon = await createDaemon({ cmuxFactory: async () => { throw Object.assign(new Error("no socket"), { code: "ENOENT" }); }, tmuxExec: async () => "" });
+    const { db, deps } = daemon;
+    try {
+      const owner = deps.rigRepo.createRig("pinned-owner");
+      const archived = deps.rigRepo.createRig("archived-suffix");
+      db.prepare("UPDATE rigs SET archived_at = ? WHERE id = ?").run("2026-01-01T00:00:00Z", archived.id);
+      const node = deps.rigRepo.addNode(owner.id, "worker.pinned", { runtime: null });
+      deps.sessionRegistry.registerSession(node.id, "pinned@missing-suffix");
+      deps.sessionRegistry.updateBinding(node.id, { tmuxSession: "pinned@archived-suffix" });
+      const hosted = vi.spyOn(deps.queueRepo, "isHostedMember");
+      const fileReads = vi.spyOn(fs, "readFileSync");
+      for (const destination of ["pinned@missing-suffix", "pinned@archived-suffix", "worker-pinned@pinned-owner"]) {
+        expect(deps.queueRepo.destinationAdvisory(destination), destination).toBeNull();
+      }
+      expect(hosted).not.toHaveBeenCalled();
+      expect(fileReads).not.toHaveBeenCalled();
+      fileReads.mockRestore(); hosted.mockRestore();
+      expect(deps.queueRepo.destinationAdvisory("absent@missing-suffix")?.status).toBe("missing");
+      expect(deps.queueRepo.destinationAdvisory("absent@archived-suffix")?.status).toBe("archived");
+      const other = deps.rigRepo.addNode(owner.id, "worker.other", { runtime: null });
+      deps.sessionRegistry.registerSession(other.id, "pinned@missing-suffix");
+      expect(deps.queueRepo.destinationAdvisory("pinned@missing-suffix")?.status).toBe("unknown");
+    } finally {
+      vi.restoreAllMocks(); daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop();
+      deps.seatActivityService?.stop(); db.close();
+    }
   });
 
   it("queue admission advises on missing local seats while preserving destinations", async () => {
@@ -490,7 +1058,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         transitions: (db.prepare("SELECT COUNT(*) count FROM queue_transitions").get() as { count: number }).count,
       });
 
-      for (const destination of ["product-ba@unknown", "bare-seat"]) {
+      for (const destination of ["bare-seat"]) {
         const before = counts();
         const response = await create(destination);
         expect(response.status).toBe(400);
@@ -501,7 +1069,10 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         "product-member.dot@membership-target", "flat@membership-target", "adopted-alias@membership-target"]) {
         const response = await create(destination);
         expect(response.status, destination).toBe(201);
-        expect((await response.json()).advisories, destination).toBeUndefined();
+        // No missing-seat advisory. A seat with no running pane may carry the create's reachability fact (nothing can hear
+        // the work now), which is about whether it's listening, not whether the seat exists.
+        const advisories = ((await response.json()).advisories ?? []) as Array<{ code: string }>;
+        expect(advisories.filter((advisory) => advisory.code !== "destination_reachability"), destination).toEqual([]);
       }
       const membershipReads = vi.spyOn(db, "prepare");
       for (const destination of ["product-ba@membership-target", "product-stopped@membership-target",
@@ -516,7 +1087,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         .run("advisory-unrelated-snapshot", target.id, "manual", "complete", JSON.stringify({ sessions: { unexpected: true } }));
       const withSnapshot = await create("product-ba@membership-target");
       expect(withSnapshot.status).toBe(201);
-      expect((await withSnapshot.json()).advisories).toBeUndefined();
+      expect(((await withSnapshot.json()).advisories ?? []).filter((a: { code: string }) => a.code !== "destination_reachability")).toEqual([]);
       const dotted = "product.ba@membership-target";
       expect(resolveGuardTarget(db, dotted)).toBeNull();
       expect(resolveGuardTarget(db, "product-ba@membership-target")).not.toBeNull();
@@ -531,7 +1102,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       deps.sessionRegistry.registerSession(dottedAlias.id, "adopted.dot@membership-target");
       const aliasResponse = await create("adopted.dot@membership-target");
       expect(aliasResponse.status).toBe(201);
-      expect((await aliasResponse.json()).advisories).toBeUndefined();
+      expect(((await aliasResponse.json()).advisories ?? []).filter((a: { code: string }) => a.code !== "destination_reachability")).toEqual([]);
       const typo = "prodcut-ba@membership-target";
       const response = await create(typo);
       expect(response.status).toBe(201);
@@ -657,7 +1228,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     }
   });
 
-  it("GAP-7 shares one custom absolute CODEX_HOME between production session env and adapter config writes", async () => {
+  it.each([false, true])("GAP-7 shares one custom absolute CODEX_HOME and provisions hooks when relay staging fails: %s", async (stagingFails) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-gap7-custom-"));
     const daemonHome = path.join(root, "daemon-home");
     const codexHome = path.join(root, "daemon-codex");
@@ -667,6 +1238,8 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     process.env.HOME = daemonHome;
     process.env.CODEX_HOME = codexHome;
     let result: Awaited<ReturnType<typeof createDaemon>> | undefined;
+    const stage = stagingFails ? vi.spyOn(codexActivityRelay, "stageCodexActivityRelay").mockImplementation(() => { throw new Error("fixture staging failure"); }) : undefined;
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     try {
       result = await createDaemon({
@@ -684,7 +1257,17 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       const configPath = path.join(codexHome, "config.toml");
       expect(fs.readFileSync(configPath, "utf8")).toContain(`[projects."${workspace}"]`);
       expect(fs.existsSync(path.join(daemonHome, ".codex", "config.toml"))).toBe(false);
+      const { CodexRuntimeAdapter } = await import("../src/adapters/codex-runtime-adapter.js");
+      if (!(adapter instanceof CodexRuntimeAdapter)) throw new Error("expected the production Codex adapter");
+      adapter.ensureCodexActivityHooks();
+      const shippedRelay = path.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs");
+      const relay = stagingFails ? shippedRelay : path.join(OPENRIG_HOME, "runtime/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs");
+      expect(fs.readFileSync(configPath, "utf8")).toContain(`node "${relay}"`);
+      expect(fs.readFileSync(relay)).toEqual(fs.readFileSync(shippedRelay));
+      if (stagingFails) expect(warning).toHaveBeenCalledWith(expect.stringContaining("using the shipped relay"), expect.any(Error));
     } finally {
+      stage?.mockRestore();
+      warning.mockRestore();
       result?.db.close();
       restoreEnv(saved);
       fs.rmSync(root, { recursive: true, force: true });

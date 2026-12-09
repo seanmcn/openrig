@@ -5,6 +5,7 @@ import type { DaemonClient } from "../client.js";
  *
  * Derived each time from existing records, never stored: the automatic path's disposition (accepted, or
  * deferred to intake), intake's classification, and each linked work row's current state and closure, followed through handoffs.
+ * With no routing record, intake's own record of the item (the row it opened, or the one it was added to) says it arrived.
  * Classification, queue persistence, custody and completion stay distinct, and a closed row is reported
  * as its owner's outcome, not as proof a fix shipped. Readers' recorded actions (act, decline, duplicate) are shown beside
  * it; when nothing automatic linked work, the newest reader-linked work decides the stage.
@@ -30,7 +31,7 @@ async function work(client: Get, qitemId: string): Promise<Work> {
   const via: string[] = [];
   for (let id = qitemId; ;) {
     const trail = via.length ? { handedOnFrom: [...via] } : {};
-    const res = await client.get<QueueRow>(`/api/queue/${encodeURIComponent(id)}`);
+    const res = await client.get<QueueRow>(`/api/queue/${encodeURIComponent(id)}`).catch(() => ({ status: 0, data: null }));
     if (res.status >= 400 || !object(res.data))
       return { qitemId: id, state: res.status === 404 ? "missing" : "unavailable", ...trail, unknown: res.status === 404 ? "row_missing" : "row_read_failed" };
     const r = res.data;
@@ -40,12 +41,35 @@ async function work(client: Get, qitemId: string): Promise<Work> {
     if (r.state !== "handed-off" && r.closureReason !== "handed_off_to" && r.closureReason !== "superseded") return closed;
     if (via.length >= HOPS) return { ...closed, unknown: "too_many_handoffs" };
     // An older daemon ignores the filter and lists other rows; only a row naming this one as its origin counts.
-    const next = await client.get<unknown>(`/api/queue/list?handedOffFrom=${encodeURIComponent(id)}&limit=5&compact=1`);
+    const next = await client.get<unknown>(`/api/queue/list?handedOffFrom=${encodeURIComponent(id)}&limit=5&compact=1`).catch(() => ({ status: 0, data: null }));
     const successor = next.status === 200 && Array.isArray(next.data) ? next.data.find(x => object(x) && x.handedOffFrom === id) : undefined;
     if (!successor || typeof successor.qitemId !== "string")
       return { ...closed, unknown: next.status === 200 ? "successor_not_recorded" : "successor_read_failed" };
     via.push(id); id = successor.qitemId;
   }
+}
+
+/** With no routing record, intake's own record of the item: the intake row it opened, or the pending one it was added to.
+ *  A daemon without that read, or a read that fails, leaves it unknown, never "awaiting" or "reached". */
+async function intake(client: Get, streamItemId: string) {
+  const res = await client.get<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}/intake`)
+    .catch((error: unknown) => ({ status: 0, data: { error: error instanceof Error ? error.message : String(error) } }));
+  const record = res.status === 200 && object(res.data) && "intake" in res.data ? res.data.intake : undefined;
+  if (record === null) return { stage: "awaiting_intake", summary: "No routing decision is recorded yet." };
+  if (object(record) && record.exact === false) {
+    return { stage: "intake_unknown", summary: "No routing decision is recorded yet, and whether it reached intake couldn't be checked: its id is longer than intake's note keeps, so it can't be told apart from another long id." };
+  }
+  if (object(record) && typeof record.qitemId === "string") {
+    const where = record.how === "folded" ? `it was added to intake row ${record.qitemId}` : `it opened intake row ${record.qitemId}`;
+    // A handed-off row moved on to a successor that may still decide; only these states end the row.
+    const decision = ["done", "failed", "denied", "canceled"].includes(record.state)
+      ? `, and that row was closed (${record.state}) without a recorded decision for this item.`
+      : `, which is ${record.state}. No routing decision is recorded yet.`;
+    return { stage: "in_intake", summary: `It reached intake: ${where}${decision}`,
+      intake: { qitemId: record.qitemId, how: record.how, state: record.state } };
+  }
+  const why = res.status === 404 ? "this daemon doesn't serve intake records" : `the intake read failed (${res.status || "no response"})`;
+  return { stage: "intake_unknown", summary: `No routing decision is recorded yet, and whether it reached intake couldn't be checked: ${why}.` };
 }
 
 async function routed(client: Get, streamItemId: string) {
@@ -68,7 +92,7 @@ async function routed(client: Get, streamItemId: string) {
     const deferred = d && { at: d.acceptedAt, by: d.acceptedBy, reason: d.reason };
     if (!c) return deferred
       ? { stage: "deferred_to_intake", summary: `The automatic path deferred it to intake (${d!.reason}). Intake hasn't recorded a decision yet.`, deferred }
-      : { stage: "awaiting_intake", summary: "No routing decision is recorded yet." };
+      : await intake(client, streamItemId);
     return { stage: "decided_by_intake", summary: `${classification?.path === "experiment" ? `An advisory experiment run by ${c.classifierSession}` : `Intake (${c.classifierSession})`} recorded ${c.action ?? "a classification"}${c.classificationDestination ? ` for ${c.classificationDestination}` : ""}. Work it opened by hand isn't linked here.`,
       classification, ...(deferred ? { deferred } : {}) };
   }
@@ -83,7 +107,7 @@ async function routed(client: Get, streamItemId: string) {
   if (["handed_to_intake", "target_missing", "target_closed"].includes(outcome))
     return { stage: "with_intake", summary: `Accepted as ${d.disposition}, but applying it ended ${outcome.replace(/_/g, " ")}; intake has it.`, accepted, application: d.applied, classification, work: rows };
   const row = rows[0];
-  const moved = row?.handedOnFrom ? `, handed on to ${row.qitemId}` : "";
+  const moved = row?.handedOnFrom ? `, handed off to ${row.qitemId}` : "";
   if (!row || row.unknown) {
     const why = `${(row?.unknown ?? "no_linked_row").replace(/_/g, " ")}${row?.closedToward ? `; closed toward ${row.closedToward}` : ""}`;
     return { stage: "work_unknown", summary: `${d.disposition === "join" ? "Joined to" : "Opened"} ${linked}${moved}; its current state is unknown (${why}).`,
@@ -97,12 +121,12 @@ async function routed(client: Get, streamItemId: string) {
 }
 
 /** Stages where no automatic work is live (none linked, or its effect ended with intake); a reader's linked work decides them. */
-const READER_DECIDES = ["awaiting_intake", "deferred_to_intake", "decided_by_intake", "no_action", "with_intake", "unavailable"];
+const READER_DECIDES = ["awaiting_intake", "in_intake", "intake_unknown", "deferred_to_intake", "decided_by_intake", "no_action", "with_intake", "unavailable"];
 
 export async function streamOutcome(client: Get, streamItemId: string) {
   const [base, actionsRes] = await Promise.all([routed(client, streamItemId),
-    client.get<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}/actions`)]);
-  if (actionsRes.status !== 200 || !object(actionsRes.data) || !Array.isArray(actionsRes.data.current)) return { ...base, readers: "unavailable" };
+    client.get<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}/actions`).catch(() => null)]);
+  if (actionsRes?.status !== 200 || !object(actionsRes.data) || !Array.isArray(actionsRes.data.current)) return { ...base, readers: "unavailable" };
   const current = actionsRes.data.current as ReaderAction[];
   if (!current.length) return base;
   const readers = current.map(a => ({ reader: a.readerSession, action: a.action, at: a.actedAt, ...(a.workQitemId ? { work: a.workQitemId } : {}),
@@ -122,7 +146,7 @@ export async function streamOutcome(client: Get, streamItemId: string) {
   // Nothing automatic linked work: the newest reader-linked work is what the poster follows.
   const by = acted[0]!;
   const row = followed.get(by.workQitemId!)!;
-  const moved = row.handedOnFrom ? `, handed on to ${row.qitemId}` : "";
+  const moved = row.handedOnFrom ? `, handed off to ${row.qitemId}` : "";
   const why = `${(row.unknown ?? "").replace(/_/g, " ")}${row.closedToward ? `; closed toward ${row.closedToward}` : ""}`;
   return { ...base, readers, ...parallel, work: [row],
     stage: row.unknown ? "work_unknown" : OPEN.includes(row.state) ? "work_open" : "work_closed",

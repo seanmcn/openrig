@@ -1,14 +1,17 @@
+import type { AgentActivityStore } from "../agent-activity-store.js";
+import { FRESHNESS_THRESHOLD_MS } from "../context-usage-store.js";
 import { observeCodexRebuildPermissions } from "../codex-rebuild-permissions.js";
 import { realpathSync, statSync } from "node:fs";
 import type { SessionRegistry } from "../session-registry.js";
 import type { SeatIdentityStore } from "../seat-identity-store.js";
 import type { ContextUsageStore } from "../context-usage-store.js";
+import { ompProcessInPane, type OmpSeatState } from "../../adapters/omp-seat-protocol.js";
 import { parseSqliteUtcMs } from "../sqlite-time.js";
 import { ProcessCensus } from "../process-census.js";
 import {
   resolveIdentityVerifiedClaudeRecord, resolveIdentityVerifiedPiRecord,
   resolveLiveCodexThreadId, readCurrentPiOccupantModel,
-  type CurrentGenerationDeps, type PiOccupantRecordInput, type PiRecordSelection,
+  type CurrentGenerationDeps, type PiOccupantRecordInput, type PiRecordSelection, type ProcessRow,
 } from "./current-generation-record.js";
 import {
   readClaudeModelObservation, readCodexModelObservation, readPiModelObservation,
@@ -19,7 +22,7 @@ import type { EffectiveModelRead, PinnedSeat } from "./model-divergence-monitor.
 export interface ModelObservation {
   status: "observed" | "unknown";
   model: string | null;
-  source: NativeModelObservation["source"] | null;
+  source: NativeModelObservation["source"] | "omp-tui-selection" | "omp-assistant-response" | "runner_reported" | null;
   observedAt: string | null;
   generation: string | null;
   reason: string | null;
@@ -32,18 +35,24 @@ export function unknownModelObservation(reason: string, generation: string | nul
 
 interface Seat { nodeId: string; sessionName: string; runtime: string | null; generation: string | null }
 interface Deps {
-  sessions: Pick<SessionRegistry, "currentOccupantTenure" | "getBindingForNode" | "currentOccupantGenerationForSession">;
+  runnerObservations?: Pick<AgentActivityStore, "getRunnerObservation">;
+  sessions: Pick<SessionRegistry, "currentOccupantTenure" | "getBindingForNode" | "currentOccupantGenerationForSession" | "isOccupantContinuedByAdoption">;
   identities: Pick<SeatIdentityStore, "getForNode">;
   context: Pick<ContextUsageStore, "readSidecar">;
   codexRollout: (threadId: string, sessionName: string, reporting: boolean) => string | null;
-  piRunner: (sessionName: string) => PiOccupantRecordInput["runner"];
+  piRunner: (sessionName: string, runtime?: "pi" | "omp") => PiOccupantRecordInput["runner"];
+  ompTuiState?: (sessionName: string) => OmpSeatState | null;
   native: CurrentGenerationDeps;
   census: ProcessCensus;
   readAllPaneProcesses?: () => Promise<Map<string, { pid: number | null }> | null>;
   now?: () => number;
 }
 type InventoryNode = { nodeId: string; canonicalSessionName: string | null; runtime: string | null; sessionStatus: string | null };
-type PendingObservation = { pane: string; finish: (pid: number | null, unavailableReason?: string) => ModelObservation };
+type PendingObservation = {
+  pane: string | null;
+  recheckOmpWriter?: boolean;
+  finish: (pid: number | null, unavailableReason?: string, finalProcesses?: ProcessRow[] | null) => ModelObservation;
+};
 type Selection = { ok: true; path: string; notBeforeMs?: number } | { ok: false; reason: string };
 type Binding = { tmuxSession: string | null; tmuxPane: string | null };
 /** The verified current Pi runner plus its newest own turn, read with the occupant unchanged throughout. */
@@ -76,7 +85,7 @@ export class CurrentModelReader {
         identity: this.deps.identities.getForNode(seat.nodeId), sidecar: sidecar.ok ? sidecar.data : null,
       }, native, (path) => { try { return statSync(path).isFile(); } catch { return false; } });
     }
-    if (seat.runtime === "pi") return this.selectPi(seat, native);
+    if (seat.runtime === "pi" || (reporting && seat.runtime === "omp")) return this.selectPi(seat, native);
     return { ok: false, reason: "runtime has no supported native model reader" };
   }
 
@@ -90,7 +99,8 @@ export class CurrentModelReader {
   }
 
   private selectPi(seat: Seat, native: CurrentGenerationDeps): Promise<PiRecordSelection> {
-    return resolveIdentityVerifiedPiRecord({ ...this.occupant(seat), runner: this.deps.piRunner(seat.sessionName) }, native,
+    const runtime = seat.runtime === "omp" ? "omp" : "pi";
+    return resolveIdentityVerifiedPiRecord({ ...this.occupant(seat), runtime, runner: this.deps.piRunner(seat.sessionName, runtime) }, native,
       (path) => { try { return realpathSync(path); } catch { return null; } });
   }
 
@@ -180,30 +190,40 @@ export class CurrentModelReader {
     return fact;
   }
 
-  /** Two bulk pane queries per inventory, one shared lazy process census, no per-seat tmux execs.
-   * The final query starts AFTER all record selections/reads, including cache hits. */
-  async observeInventory(nodes: InventoryNode[]): Promise<ModelObservation[]> {
-    const listProcesses = this.processCensus.cycleLister();
-    if (!this.deps.readAllPaneProcesses) return Promise.all(nodes.map(n => this.observe(n, listProcesses)));
-    let before: ReturnType<NonNullable<Deps["readAllPaneProcesses"]>> | undefined;
-    const native = { ...this.deps.native, listProcesses, getPanePid: async (pane: string) => {
-      before ??= this.deps.readAllPaneProcesses!();
-      return (await before)?.get(pane)?.pid ?? null;
-    } };
-    const prepared = await Promise.all(nodes.map(n => this.prepare(n, native)));
-    if (!prepared.some(p => "finish" in p)) return prepared as ModelObservation[];
-    let after: Map<string, { pid: number | null }> | null = null;
-    try { after = await this.deps.readAllPaneProcesses(); } catch { /* UNKNOWN, never a fallback subprocess storm. */ }
-    return prepared.map(p => "finish" in p ? p.finish(after?.get(p.pane)?.pid ?? null, after === null ? "native-read-unavailable" : "pane-unavailable") : p);
+  /** Both pane samples are bulk reads when supported. A native OMP writer needs one further
+   * process census, shared by all such seats after their record and pane reads complete. */
+  observeInventory(nodes: InventoryNode[], listProcesses: CurrentGenerationDeps["listProcesses"] = this.processCensus.cycleLister()): Promise<ModelObservation[]> {
+    return this.observeNodes(nodes, listProcesses, this.deps.readAllPaneProcesses);
   }
 
   async observe(node: InventoryNode, listProcesses = this.processCensus.cycleLister()): Promise<ModelObservation> {
-    const prepared = await this.prepare(node, { ...this.deps.native, listProcesses });
-    if (!("finish" in prepared)) return prepared;
-    let finalPid: number | null = null;
-    let unavailableReason = "pane-unavailable";
-    try { finalPid = await this.deps.native.getPanePid(prepared.pane); } catch { unavailableReason = "native-read-unavailable"; }
-    return prepared.finish(finalPid, unavailableReason);
+    const [result] = await this.observeNodes([node], listProcesses);
+    return result!;
+  }
+
+  private async observeNodes(nodes: InventoryNode[], listProcesses: CurrentGenerationDeps["listProcesses"],
+    readAllPanes?: Deps["readAllPaneProcesses"]): Promise<ModelObservation[]> {
+    let before: ReturnType<NonNullable<typeof readAllPanes>> | undefined;
+    const getPanePid = readAllPanes ? async (pane: string) => {
+      before ??= readAllPanes();
+      return (await before)?.get(pane)?.pid ?? null;
+    } : this.deps.native.getPanePid;
+    const prepared = await Promise.all(nodes.map(node => this.prepare(node, { ...this.deps.native, listProcesses, getPanePid })));
+    let after: ReturnType<NonNullable<typeof readAllPanes>> | undefined;
+    const panes = await Promise.all(prepared.map(async observation => {
+      if (!("finish" in observation) || observation.pane === null) return { pid: null };
+      try {
+        if (!readAllPanes) return { pid: await this.deps.native.getPanePid(observation.pane) };
+        after ??= readAllPanes();
+        const rows = await after;
+        return { pid: rows?.get(observation.pane)?.pid ?? null, reason: rows ? "pane-unavailable" : "native-read-unavailable" };
+      } catch { return { pid: null, reason: "native-read-unavailable" }; }
+    }));
+    const needsProcesses = prepared.some((observation, i) => "finish" in observation && observation.recheckOmpWriter && panes[i]!.pid !== null);
+    const finalProcesses = needsProcesses ? await this.processCensus.listFresh().catch(() => null) : null;
+    // No await between the final process snapshot, occupant/sidecar rechecks and publication.
+    return prepared.map((observation, i) => "finish" in observation
+      ? observation.finish(panes[i]!.pid, panes[i]!.reason, finalProcesses) : observation);
   }
 
   private async prepare(node: InventoryNode, native: CurrentGenerationDeps): Promise<ModelObservation | PendingObservation> {
@@ -212,7 +232,21 @@ export class CurrentModelReader {
     const unknown = (reason: string) => unknownModelObservation(reason, generation);
     if (node.sessionStatus !== "running" || !node.canonicalSessionName) return unknown("seat-not-running");
     const sessionName = node.canonicalSessionName;
-    if (!["claude-code", "codex", "pi"].includes(node.runtime ?? "")) return unknown("unsupported-runtime");
+    if (!["claude-code", "codex", "pi", "omp", "omp-tui"].includes(node.runtime ?? "")) {
+      if (!node.runtime || ["stub", "terminal"].includes(node.runtime) || !this.deps.runnerObservations) return unknown("unsupported-runtime");
+      const policy = { freshnessMs: FRESHNESS_THRESHOLD_MS, runtime: node.runtime };
+      const initial = this.deps.runnerObservations.getRunnerObservation(node.nodeId, "model", policy);
+      if (!initial.report) return unknown(initial.reason?.replaceAll("_", "-") ?? "no-data");
+      // Recheck after the caller's final await; a replacement cannot satisfy a read begun against another run.
+      return { pane: null, finish: () => {
+        if (this.deps.sessions.getBindingForNode(node.nodeId)?.tmuxSession !== sessionName) return unknown("occupant-changed-during-read");
+        const read = this.deps.runnerObservations!.getRunnerObservation(node.nodeId, "model", policy);
+        if (read.report && read.report.runId !== initial.report!.runId) return unknown("occupant-changed-during-read");
+        if (!read.report) return unknown(read.reason?.replaceAll("_", "-") ?? "no-data");
+        return { status: "observed", model: read.report.observations.model!.id, source: "runner_reported",
+          observedAt: read.report.occurredAt, generation: read.report.generation, reason: null };
+      } };
+    }
     const boot = tenure ? parseSqliteUtcMs(tenure.bootAt) : NaN;
     if (!generation || !Number.isFinite(boot) || this.deps.sessions.currentOccupantGenerationForSession(sessionName) !== generation) return unknown("occupant-unknown");
     const binding = this.deps.sessions.getBindingForNode(node.nodeId);
@@ -220,6 +254,29 @@ export class CurrentModelReader {
     try {
       const pid = await native.getPanePid(binding.tmuxPane);
       if (!pid) return unknown("pane-unavailable");
+      if (node.runtime === "omp-tui") {
+        const read = () => this.deps.ompTuiState?.(sessionName);
+        const state = read();
+        if (!state?.ready || state.exited || !state.launchId || !state.pid || state.nodeId !== node.nodeId || (!state.generation || (state.generation !== generation && !this.deps.sessions.isOccupantContinuedByAdoption(node.nodeId, state.generation))))
+          return unknown("record-identity-missing-or-ambiguous");
+        const process = ompProcessInPane(await native.listProcesses(), pid, state);
+        const started = Date.parse(process?.startedAt ?? "");
+        if (!Number.isFinite(started)) return unknown("record-identity-missing-or-ambiguous");
+        return { pane: binding.tmuxPane, recheckOmpWriter: true, finish: (finalPid, unavailableReason = "pane-unavailable", rows) => {
+          if (!this.occupantUnchanged(node.nodeId, sessionName, generation, binding, pid, finalPid)) return unknown("occupant-changed-during-read");
+          if (!finalPid) return unknown(unavailableReason);
+          const latest = read();
+          if (!latest?.ready || latest.exited || latest.pid !== state.pid || latest.launchId !== state.launchId ||
+              latest.nodeId !== node.nodeId || latest.generation !== state.generation) return unknown("occupant-changed-during-read");
+          if (!rows) return unknown("native-read-unavailable");
+          const currentWriter = ompProcessInPane(rows, finalPid, latest);
+          if (Date.parse(currentWriter?.startedAt ?? "") !== started) return unknown("occupant-changed-during-read");
+          if (typeof latest.model !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:/@+\-]{0,199}$/.test(latest.model)) return unknown("model-identifier-unreadable");
+          const at = Date.parse(latest.updatedAt), now = (this.deps.now ?? Date.now)();
+          if (!Number.isFinite(at) || at < Math.max(boot, started) || at > now || now - at >= FRESHNESS_THRESHOLD_MS) return unknown("model-sample-not-current");
+          return { status: "observed", model: latest.model, source: "omp-tui-selection", observedAt: latest.updatedAt, generation, reason: null };
+        } };
+      }
       // Codex uses the exact registered pane rather than a same-name target. Claude/Pi additionally
       // apply their existing identity/sidecar checks inside select().
       const reportingNative = { ...native,
@@ -242,7 +299,7 @@ export class CurrentModelReader {
         const at = Date.parse(fact.observedAt);
         if (at <= boot) return unknown("record-predates-current-occupant");
         if (at > (this.deps.now ?? Date.now)()) return unknown("record-time-in-future");
-        return { status: "observed", model: fact.model, source: fact.source, observedAt: fact.observedAt, generation, reason: null };
+        return { status: "observed", model: fact.model, source: node.runtime === "omp" ? "omp-assistant-response" : fact.source, observedAt: fact.observedAt, generation, reason: null };
       } };
     } catch { return unknown("native-read-unavailable"); }
   }

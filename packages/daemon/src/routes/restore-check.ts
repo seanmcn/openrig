@@ -7,10 +7,14 @@ import { RestoreCheckService, type RestoreCheckDeps, type NodeInventoryEntry, ty
 import { createDesiredClaudeActivityHooksReader } from "../domain/desired-claude-activity-hooks.js";
 import { deriveRelayEvents } from "../domain/claude-activity-hooks.js";
 import { getNodeInventory } from "../domain/node-inventory.js";
+import { readMaterializedRoster } from "../domain/snapshot-capture.js";
 import { resolveLegacyTopologyRigsRoot } from "../domain/user-settings/settings-store.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SnapshotRepository } from "../domain/snapshot-repository.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "../domain/rehydrate-eligibility.js";
+import { readRestorePoolState } from "../domain/seat-pool-slots.js";
+import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
+import { readTopologyRoster } from "../domain/snapshot-capture.js";
 
 function getDeps(c: { get(key: never): unknown }): {
   rigRepo: RigRepository;
@@ -132,6 +136,7 @@ function getStartupContext(db: Database.Database, nodeId: string): StartupContex
           category: typeof candidate["category"] === "string" ? candidate["category"] : null,
           sourcePath: typeof candidate["sourcePath"] === "string" ? candidate["sourcePath"] : null,
           resourceType: typeof candidate["resourceType"] === "string" ? candidate["resourceType"] : null,
+          resourcePath: typeof candidate["resourcePath"] === "string" ? candidate["resourcePath"] : null,
         }];
       }),
     };
@@ -190,6 +195,9 @@ export function createRestoreCheckService(
     getStartupContext: (nodeId: string) => {
       return getStartupContext(rigRepo.db, nodeId);
     },
+    // The roster a current-state restore uses: the latest recorded one, read as snapshot capture reads it (a malformed
+    // one throws, and restore-check reports the restore inputs as unknown).
+    getMaterializedRoster: (rigId: string) => readMaterializedRoster(rigRepo.db, rigId),
     hasSnapshot: (rigId: string) => {
       return snapshotRepo.listSnapshots(rigId).length > 0;
     },
@@ -200,14 +208,33 @@ export function createRestoreCheckService(
     getRestoreInputs: (rigId: string) => {
       const rig = rigRepo.getRig(rigId);
       if (!rig) return { unavailable: `Rig ${rigId} no longer exists` };
-      const selected = snapshotRepo.selectRestoreUsable(rigId);
-      if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
-        return {
-          currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
-          reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
-        };
+      const poolState = readRestorePoolState(rigRepo.db, rig.nodes);
+      // Restore keeps these seats down as it does drained pool agents. Read beside the pool state, so a failed input read
+      // below keeps them.
+      const stoppedBeforeStart = seatsStoppedBeforeStart(rigRepo.db, rig.nodes.map((node) => node.id));
+      try {
+        const selected = snapshotRepo.selectRestoreUsable(rigId);
+        if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
+          // A current-state rehydrate takes its roster from the rig's recorded topology roster, so a member outside it
+          // is left as it is there too. A malformed roster stops that restore; restore-check then claims nothing about it.
+          let notRestoredNodeIds: string[] | undefined;
+          try {
+            const roster = readTopologyRoster(snapshotRepo.db, rigId);
+            if (roster) notRestoredNodeIds = rig.nodes.map((node) => node.id).filter((nodeId) => !roster.includes(nodeId));
+          } catch { notRestoredNodeIds = undefined; }
+          return {
+            currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
+            poolState,
+            stoppedBeforeStart,
+            reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
+            ...(notRestoredNodeIds ? { notRestoredNodeIds } : {}),
+          };
+        }
+        return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId),
+          poolState, stoppedBeforeStart };
+      } catch (err) {
+        return { unavailable: err instanceof Error ? err.message : String(err), poolState, stoppedBeforeStart };
       }
-      return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId) };
     },
     probeDaemonHealth: () => {
       // We're inside the daemon — if this route is responding, daemon is healthy

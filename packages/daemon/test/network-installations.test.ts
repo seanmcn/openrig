@@ -1,29 +1,34 @@
 // Enrolling in an account and connecting seats by name, through the daemon's real network routes, against an account
 // that answers the way the account's connector routes do: a one-time code for an installation key, then a participant
 // list that answers a bearer for each newly listed name and revokes a name dropped from it.
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { readNetworkCredential, readPrivateToken } from "../src/domain/network/network-bindings.js";
 import { networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { networkRoutes } from "../src/routes/network.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
-/** Makes removing a path with this ending fail, the way a busy file does. */
+/** Makes removing an existing path with this ending fail, the way a busy file does; and moving one, the way a read-only
+ *  disk does. */
 const failRemoval = vi.hoisted(() => ({ suffix: null as string | null }));
+const failRename = vi.hoisted(() => ({ suffixes: [] as string[] }));
 vi.mock("node:fs", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs")>();
   return {
     ...real,
     rmSync: (...args: Parameters<typeof real.rmSync>) => {
-      if (failRemoval.suffix && String(args[0]).endsWith(failRemoval.suffix)) throw Object.assign(new Error("EBUSY: resource busy or locked, rm"), { code: "EBUSY" });
+      if (failRemoval.suffix && String(args[0]).endsWith(failRemoval.suffix) && real.existsSync(String(args[0]))) throw Object.assign(new Error("EBUSY: resource busy or locked, rm"), { code: "EBUSY" });
       return real.rmSync(...args);
+    },
+    renameSync: (...args: Parameters<typeof real.renameSync>) => {
+      if (failRename.suffixes.some((suffix) => String(args[0]).endsWith(suffix))) throw Object.assign(new Error("EROFS: read-only file system, rename"), { code: "EROFS" });
+      return real.renameSync(...args);
     },
   };
 });
@@ -37,9 +42,12 @@ class FakeAccount {
   key = KEY;
   readonly used = new Set<string>();
   instance: string | null = null;
+  /** The machine name each enroll carried (undefined when it sent none). */
+  readonly enrollNames: Array<string | undefined> = [];
   names = new Map<string, { gen: number; state: "connected" | "revoked" }>();
   readonly elsewhere = new Set(["taken"]);
   readonly puts: string[][] = [];
+  readonly leadLists: Array<string[] | undefined> = [];
   calls = 0;
   readonly inits: Array<{ redirect: string; signal: AbortSignal }> = [];
   /** Makes the next call fail the way fetch does on a redirect it won't follow. */
@@ -67,12 +75,13 @@ class FakeAccount {
     if (this.redirectNext) { this.redirectNext = false; throw Object.assign(new TypeError("fetch failed"), { cause: new Error("unexpected redirect") }); }
     if (this.stallNext) { this.stallNext = false; await new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true })); }
     const path = new URL(url).pathname;
-    const body = JSON.parse(init.body) as { code?: string; instance?: string; participants?: string[] };
+    const body = JSON.parse(init.body) as { code?: string; instance?: string; name?: string; participants?: string[]; leads?: string[] };
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
     if (path === "/api/connector/enroll" && init.method === "POST") {
       if (this.used.has(body.code!)) return reply(409, { error: "code_not_current" });
       if (!this.codes.has(body.code!)) return reply(400, { error: "code_not_current" });
       this.used.add(body.code!);
+      this.enrollNames.push(body.name);
       this.instance = body.instance!;
       this.enrollments++;
       this.key = `${KEY}${this.enrollments}`;
@@ -83,9 +92,11 @@ class FakeAccount {
       if (init.headers.Authorization !== `Bearer ${this.key}` || body.instance !== this.instance) return reply(401, { error: "not_enrolled" });
       if (this.delayMs) await sleep(this.delayMs);
       const list = body.participants!;
+      expect(list.every(name => typeof name === "string")).toBe(true);
       if (list.some((n) => this.elsewhere.has(n))) return reply(409, { error: "name_taken" });
       if (this.dropFails > 0) { this.dropFails--; return reply(409, { error: "drop_failed" }); }
       this.puts.push(list);
+      this.leadLists.push(body.leads);
       for (const [name, entry] of this.names) if (!list.includes(name)) entry.state = "revoked";
       const participants = list.map((name) => {
         const entry = this.names.get(name);
@@ -111,8 +122,7 @@ let seq = 0;
 let hostId: string | null = "host-a";
 beforeEach(() => {
   hostId = "host-a";
-  db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
   rigs = new RigRepository(db);
   home = mkdtempSync(join(tmpdir(), "openrig-network-account-"));
   account = new FakeAccount();
@@ -120,12 +130,13 @@ beforeEach(() => {
   app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
   app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000 }));
 });
-afterEach(() => { failRemoval.suffix = null; db.close(); rmSync(home, { recursive: true, force: true }); });
+afterEach(() => { failRemoval.suffix = null; failRename.suffixes = []; db.close(); rmSync(home, { recursive: true, force: true }); });
 
-function seat(session: string): void {
-  const rig = rigs.listRigs().find((r) => r.name === "lab") ?? rigs.createRig("lab");
+function seat(session: string, rigName = "lab"): string {
+  const rig = rigs.listRigs().find((r) => r.name === rigName) ?? rigs.createRig(rigName);
   const node = rigs.addNode(rig.id, `n${++seq}`, { runtime: "claude-code" });
   db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES (?, ?, ?, 'running')").run(`s${seq}`, node.id, session);
+  return node.id;
 }
 const post = async (path: string, body: unknown) => {
   const res = await app.request(`/api/network${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -137,7 +148,40 @@ const replace = () => post("/installations", { code: "ec1.next", site: "https://
 const status = async () => (await (await app.request("/api/network/bindings")).json()) as {
   bindings: Array<{ id: string; state: string; accountRemoval: string | null; accountRemovedAt: string | null }>; installations: Array<{ installationId: string }> };
 
-it("enrolling trades the code for a key kept privately; a used code is refused with its reason; a second enroll at the site sends nothing", async () => {
+describe("the machine name an enroll carries", () => {
+  // The account shows an installation by the name it was enrolled with; the installation's key stays `instance`.
+  async function enrollWith(opts: { hostname: string; configured?: string }): Promise<number> {
+    const named = new Hono();
+    named.use("*", async (c, next) => {
+      c.set("rigRepo" as never, rigs as never);
+      if (opts.configured !== undefined) c.set("settingsStore" as never, { resolveOne: () => ({ value: opts.configured, source: "file" }) } as never);
+      await next();
+    });
+    named.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000, hostname: () => opts.hostname }));
+    const res = await named.request("/api/network/installations", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: "ec1.good", site: "https://account.example" }) });
+    return res.status;
+  }
+
+  it("sends the machine's hostname, while the account still keys it on the host id", async () => {
+    expect(await enrollWith({ hostname: "lab-box-1" })).toBe(201);
+    expect(account.enrollNames).toEqual(["lab-box-1"]);
+    expect(account.instance).toBe("host-a");
+  });
+
+  it("sends the configured display name before the hostname", async () => {
+    expect(await enrollWith({ hostname: "lab-box-1", configured: "Build box" })).toBe(201);
+    expect(account.enrollNames).toEqual(["Build box"]);
+  });
+
+  it("sends no name when none is known, rather than inventing one", async () => {
+    rigs.createRig("lab"); rigs.createRig("ops");
+    expect(await enrollWith({ hostname: "localhost" })).toBe(201);
+    expect(account.enrollNames).toEqual([undefined]);
+  });
+});
+
+it("enrolling trades the code for a key kept privately; a used code is refused with its reason; a second code at the site goes to the account", async () => {
   const enrolled = await enroll();
   expect(enrolled).toMatchObject({ status: 201, data: { site: "https://account.example/", installationId: "inst-1", name: "lab" } });
   expect(enrolled.data.id).toMatch(/^neti-[0-9a-f]{20}$/);
@@ -149,14 +193,18 @@ it("enrolling trades the code for a key kept privately; a used code is refused w
   expect(listed).toContain(enrolled.data.id);
   expect(listed).not.toContain(KEY);
 
+  // One OpenRig can be enrolled in several networks at a site, so a second code goes to the account; this one is spent.
+  // (Several-network behaviour is covered in network-installations-several.test.ts.)
+  const again = await enroll();
+  expect(again).toMatchObject({ status: 409, data: { error: "code_not_current" } });
   const calls = account.calls;
-  expect(await enroll()).toMatchObject({ status: 409, data: { error: "already_enrolled" } });
-  expect(account.calls).toBe(calls);
   expect(await post("/installations", { code: "ec1.good", site: "http://other.example", allowHttp: false })).toMatchObject({ status: 400, data: { error: "http_not_allowed" } });
   expect(account.calls).toBe(calls);
 
-  // The same code at another site: the account says it's spent.
-  expect(await post("/installations", { code: "ec1.good", site: "https://second.example" })).toMatchObject({ status: 409, data: { error: "code_not_current" } });
+  // The same code at another site: the account says it's spent. The words don't claim how long a code lasts or how often it works.
+  const spent = await post("/installations", { code: "ec1.good", site: "https://second.example" });
+  expect(spent).toMatchObject({ status: 409, data: { error: "code_not_current" } });
+  expect(spent.data.message).toBe("The account refused the code (code_not_current). Get a new code from your account page.");
 });
 
 it("connecting by name lists it with the account and binds to the account's MCP front with its bearer; a second seat keeps the first listed", async () => {
@@ -296,7 +344,8 @@ it("enroll --replace repairs an installation the account forgot: the old key wor
   const refused = await connect("b@lab", "beta");
   expect(refused).toMatchObject({ status: 401, data: { error: "not_enrolled" } });
   expect(refused.data.message).toContain("rig network enroll <code> --site https://account.example/ --replace");
-  expect(await enroll()).toMatchObject({ status: 409, data: { error: "already_enrolled" } });
+  // A plain enroll never replaces: its code goes to the account, which refuses this spent one.
+  expect(await enroll()).toMatchObject({ status: 409, data: { error: "code_not_current" } });
 
   // A refused new code changes nothing.
   const keyFile = networkInstallationKeyFile(home, first.data.id);
@@ -467,6 +516,74 @@ it("a replace whose old binding can't be ended changes nothing here: the switch 
   expect(now.bindings.find((b) => b.id === alpha.data.id)).toMatchObject({ state: "active" });
 });
 
+it("a failed replace whose old key can't be put back names where each key is, not that nothing changed", async () => {
+  seat("a@lab");
+  const first = await enroll();
+  const alpha = await connect("a@lab", "alpha");
+  const keyFile = networkInstallationKeyFile(home, first.data.id);
+  const oldKey = readPrivateToken(keyFile, () => "missing");
+  db.exec("CREATE TRIGGER fail_end BEFORE UPDATE OF state ON network_bindings BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
+  failRename.suffixes = ["key.json.prev"];
+  const failed = await replace();
+  failRename.suffixes = [];
+  expect(failed).toMatchObject({ status: 500, data: { error: "replace_failed" } });
+  // The new key reached key.json before the transaction failed, so it's there now, beside the earlier one.
+  expect(failed.data.message).toContain("Its record and bindings here are unchanged, but its key files need a step by hand. The earlier key couldn't be put back (EROFS");
+  expect(failed.data.message).toContain(`it's at ${keyFile}.prev, and ${keyFile} holds the new installation's key. Move ${keyFile}.prev back to ${keyFile} before you go on.`);
+  expect(failed.data.message).toContain(`a new installation whose key is in ${keyFile} until then`);
+  expect(failed.data.message).not.toContain("nothing here");
+  expect(readdirSync(dirname(keyFile)).sort()).toEqual(["key.json", "key.json.prev"]);
+  expect(readPrivateToken(keyFile, () => "missing")).toBe(account.key);
+  expect(readPrivateToken(`${keyFile}.prev`, () => "missing")).toBe(oldKey);
+  const now = await status();
+  expect(now.installations.map((i) => i.installationId)).toEqual(["inst-1"]);
+  expect(now.bindings.find((b) => b.id === alpha.data.id)).toMatchObject({ state: "active" });
+});
+
+it("a failed replace keeps its labelled error when the put-back and the staged key's removal both fail", async () => {
+  seat("a@lab");
+  const first = await enroll();
+  const alpha = await connect("a@lab", "alpha");
+  const keyFile = networkInstallationKeyFile(home, first.data.id);
+  const oldKey = readPrivateToken(keyFile, () => "missing");
+  // The staged key can't take key.json's place, the earlier key can't come back, and the staged key can't be removed.
+  failRename.suffixes = ["key.json.next", "key.json.prev"];
+  failRemoval.suffix = "key.json.next";
+  const failed = await replace();
+  failRename.suffixes = [];
+  failRemoval.suffix = null;
+  expect(failed).toMatchObject({ status: 500, data: { error: "replace_failed" } });
+  expect(failed.data.message).toContain("couldn't switch to it (EROFS: read-only file system, rename)");
+  expect(failed.data.message).toContain(`The earlier key couldn't be put back (EROFS: read-only file system, rename); it's at ${keyFile}.prev. Move ${keyFile}.prev back to ${keyFile} before you go on.`);
+  expect(failed.data.message).toContain(`The staged new key couldn't be removed (EBUSY: resource busy or locked, rm): delete ${keyFile}.next by hand.`);
+  expect(failed.data.message).toContain(`a new installation whose key is in ${keyFile}.next until then`);
+  expect(readdirSync(dirname(keyFile)).sort()).toEqual(["key.json.next", "key.json.prev"]);
+  expect(readPrivateToken(`${keyFile}.prev`, () => "missing")).toBe(oldKey);
+  expect(readPrivateToken(`${keyFile}.next`, () => "missing")).toBe(account.key);
+  const now = await status();
+  expect(now.installations.map((i) => i.installationId)).toEqual(["inst-1"]);
+  expect(now.bindings.find((b) => b.id === alpha.data.id)).toMatchObject({ state: "active" });
+});
+
+it("a failed replace with no earlier key whose new key can't be removed says to delete it, and where the new key is", async () => {
+  seat("a@lab");
+  const first = await enroll();
+  const keyFile = networkInstallationKeyFile(home, first.data.id);
+  rmSync(keyFile);
+  db.exec("CREATE TRIGGER fail_replace BEFORE UPDATE ON network_installations BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
+  failRemoval.suffix = "/key.json";
+  const failed = await replace();
+  failRemoval.suffix = null;
+  db.exec("DROP TRIGGER fail_replace");
+  expect(failed).toMatchObject({ status: 500, data: { error: "replace_failed" } });
+  expect(failed.data.message).toContain(`The new key couldn't be removed (EBUSY: resource busy or locked, rm): delete ${keyFile} by hand.`);
+  expect(failed.data.message).toContain(`a new installation whose key is in ${keyFile} until then`);
+  expect(failed.data.message).not.toContain("nothing here");
+  expect(readdirSync(dirname(keyFile))).toEqual(["key.json"]);
+  expect(readPrivateToken(keyFile, () => "missing")).toBe(account.key);
+  expect((await status()).installations.map((i) => i.installationId)).toEqual(["inst-1"]);
+});
+
 it("a replace whose old key's backup can't be removed after the switch still ends the old bindings, and reports the cleanup", async () => {
   seat("a@lab");
   const first = await enroll();
@@ -475,7 +592,53 @@ it("a replace whose old key's backup can't be removed after the switch still end
   const replaced = await replace();
   failRemoval.suffix = null;
   expect(replaced).toMatchObject({ status: 201, data: { installationId: "inst-2", replaced: { endedBindings: [{ id: alpha.data.id, participantName: "alpha" }] } } });
-  expect(replaced.data.replaced.problems).toEqual([expect.stringMatching(/backup at .*key\.json\.prev couldn't be removed \(EBUSY/)]);
+  // This account doesn't offer ending an installation, so the old one's names stay listed there: said first, with the remedy.
+  expect(replaced.data.replaced.oldAccount).toBe("unconfirmed");
+  expect(replaced.data.replaced.problems).toEqual([
+    expect.stringMatching(/^The account couldn't confirm it ended the old installation \(this account doesn't offer ending an installation from here yet\): remove it on the account page/),
+    expect.stringMatching(/backup at .*key\.json\.prev couldn't be removed \(EBUSY/),
+  ]);
   expect(readPrivateToken(networkInstallationKeyFile(home, first.data.id), () => "missing")).toBe(account.key);
   expect((await status()).bindings.find((b) => b.id === alpha.data.id)).toMatchObject({ state: "disconnected", accountRemoval: "old-installation" });
+});
+
+
+it("exports only topology-declared lead names, keeps string participants, and drops disconnected declarations", async () => {
+  const lead = seat("entry@lab"), worker = seat("worker@lab"), ordinary = seat("lead-looking-name@lab");
+  const otherLead = seat("entry@other", "other"), otherWorker = seat("worker@other", "other");
+  const lab = rigs.listRigs().find(rig => rig.name === "lab")!;
+  const other = rigs.listRigs().find(rig => rig.name === "other")!;
+  await enroll();
+  await connect("lead-looking-name@lab", "named-lead");
+  expect(account.leadLists.at(-1)).toBeUndefined();
+  rigs.addEdge(lab.id, lead, worker, "delegates_to");
+  const first = await connect("entry@lab", "alpha");
+  expect(first.status).toBe(201);
+  expect(account.leadLists.at(-1)).toEqual(["alpha"]);
+  rigs.addEdge(other.id, otherLead, otherWorker, "delegates_to");
+  const beta = await connect("entry@other", "beta");
+  expect(account.leadLists.at(-1)).toEqual(["alpha", "beta"]);
+  // Two delegation roots in lab mean no single representative in that rig; the other rig's declaration remains.
+  rigs.addEdge(lab.id, ordinary, worker, "delegates_to");
+  await connect("worker@lab", "worker");
+  expect(account.leadLists.at(-1)).toEqual(["beta"]);
+  await post(`/bindings/${beta.data.id}/disconnect`, {});
+  expect(account.leadLists.at(-1)).toBeUndefined();
+  expect(account.puts.at(-1)).not.toContain("beta");
+});
+
+it("exports a declared lead connected by its derived address rather than its physical session name", async () => {
+  const lead = seat("staged-lead@lab"), worker = seat("worker@lab");
+  const lab = rigs.listRigs().find(rig => rig.name === "lab")!;
+  rigs.addEdge(lab.id, lead, worker, "delegates_to");
+  db.prepare("INSERT INTO bindings (id, node_id, tmux_session, attachment_type) VALUES (?, ?, ?, 'tmux')")
+    .run("lead-binding", lead, "staged-lead@lab");
+  const node = db.prepare("SELECT logical_id FROM nodes WHERE id = ?").get(lead) as { logical_id: string };
+  const address = `${node.logical_id.replaceAll(".", "-")}@lab`;
+  await enroll();
+  expect((await connect(address, "alpha")).status).toBe(201);
+  expect(account.leadLists.at(-1)).toEqual(["alpha"]);
+  // Later syncs read the existing binding, whose localSession still holds the typed derived address.
+  expect((await connect("worker@lab", "worker")).status).toBe(201);
+  expect(account.leadLists.at(-1)).toEqual(["alpha"]);
 });

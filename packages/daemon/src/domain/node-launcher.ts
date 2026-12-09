@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import { SessionAddressConflict, type SessionRegistry } from "./session-registry.js";
@@ -5,7 +6,7 @@ import type { EventBus } from "./event-bus.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import type { TranscriptStore } from "./transcript-store.js";
 import type { PersistedEvent } from "./types.js";
-import { validateSessionName, deriveSessionName } from "./session-name.js";
+import { validateSessionName, deriveSessionName, boundSessionNameProblem } from "./session-name.js";
 import {
   startTranscriptRotation,
   getTranscriptRotationOptionsFromEnv,
@@ -17,15 +18,24 @@ import type { OccupantKind } from "./session-registry.js";
 import { mergeSeatEnv, seatEnvLaunchVars, type SeatEnv } from "./seat-env.js";
 import { withoutRuntimeHomes } from "./seat-runtime-home.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV, seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./claude-core-plugin-env.js";
+import { durableNodeExecutable } from "./durable-node-executable.js";
+import { launchDirEnv, recordSeatFolderEnvInSession, seatFolderEnvWarning } from "./seat-launch-environment.js";
 import { retireSeatCoreSkillCopiesForNode, seatSkillPluginDirForNode } from "./seat-skill-storage.js";
 import { seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { terminatePaneInPlace, type PaneCutoverTiming } from "./pane-cutover.js";
+import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
 
 import type { Session, Binding } from "./types.js";
 
 export type LaunchResult =
-  | { ok: true; sessionName: string; session: Session; binding: Binding; warnings?: string[] }
-  | { ok: false; code: string; message: string };
+  | { ok: true; sessionName: string; session: Session; binding: Binding; warnings?: string[];
+    /** #3253: a takeover that went ahead without the seat's requested process limit (the request stays stored). */
+    processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
+  | { ok: false; code: string; message: string;
+    /** #3253: a refused launch's limit problem (`process_limits_*`), and whether a retry may succeed. */
+    retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem;
+    /** #3870: a kept-pane takeover's failed session update, when the launch then fails (its shell, a race, or registration). */
+    warnings?: string[] };
 
 interface LaunchOpts {
   /** Startup selected-history only: refuse a same-name replacement. */
@@ -55,6 +65,20 @@ interface LaunchOpts {
   /** Launch into this pane of the seat's existing session (named by `sessionName`) instead of a new session: its process
    *  is ended in place and a shell started there, so the pane and its scrollback stay. */
   keepPane?: string;
+  /** #888, with `keepPane`: read the pane again just before its process is ended, and take it over only while it holds
+   *  nothing but its idle shell (verifyPaneEmptyShell). A pane now running something, or one that can't be read, is left
+   *  alone (`pane_not_empty`). */
+  emptyShellRecheck?: boolean;
+  standby?: import("./seat-standby.js").StandbyStop;
+  /** `sessionName` is the name this seat was bound to (restore keeps it). It is launched under that name even outside
+   *  OpenRig's naming pattern, as an adopted seat's own tmux session name is, when boundSessionNameProblem finds none. */
+  keepsBoundSessionName?: boolean;
+  /** #3253: how the new session treats the seat's process limit it can't apply (default "fresh": refused). A restore or
+   *  resume passes "recovery": it goes ahead without the limit, with a structured warning. */
+  processLimitsMode?: import("../adapters/tmux.js").ProcessLimitsMode;
+  /** A launch from a spec: create the member's declared working folder when it isn't there yet, before the terminal
+   *  starts in it. A restore or relaunch leaves this unset, so a saved folder missing on this machine isn't recreated. */
+  createCwd?: boolean;
 }
 
 interface NodeLauncherDeps {
@@ -85,6 +109,10 @@ interface NodeLauncherDeps {
   tmuxOptionDefaults?: TmuxOptionDefaultsApplier;
   /** How long a kept pane's process gets to exit, per signal (default: polled every 100 ms, 3 s each). */
   paneExit?: PaneCutoverTiming;
+  /** The process listing the empty-shell recheck reads (#888); injectable for tests. */
+  listProcesses?: NativeProcessLister;
+  /** Creates a folder and its parents, for `createCwd`. When omitted (most unit tests), a launch creates no folder. */
+  createFolder?: (path: string) => void;
 }
 
 /** For a kept pane: the failures that come before its takeover sent any signal, so this attempt stopped nothing. Every
@@ -92,6 +120,19 @@ interface NodeLauncherDeps {
 export const NOTHING_STOPPED_LAUNCH_CODES: ReadonlySet<string> = new Set([
   "node_not_found", "selection_changed", "already_bound", "invalid_session_name", "address_conflict",
   "pane_not_found",
+  // #888: the empty-shell recheck refused before any signal.
+  "pane_not_empty",
+]);
+
+/** For a new terminal: the failures that leave none, the refusals before its creation and tmux reporting that none was
+ *  created. An unconfirmed creation, a failed write and every later failure stay unknown. */
+export const NO_TERMINAL_LAUNCH_CODES: ReadonlySet<string> = new Set([
+  "node_not_found", "selection_changed", "already_bound", "invalid_session_name", "address_conflict",
+  "session_not_created",
+  // #3253: refused by the scope check before tmux is asked for a session. `process_limits_unverified` is not here: it
+  // can also come after the session was made, when its scope start isn't confirmed, and that session's removal is
+  // best effort.
+  "process_limits_unsupported", "process_limits_setup", "process_limits_invalid",
 ]);
 
 export class NodeLauncher {
@@ -106,7 +147,9 @@ export class NodeLauncher {
   private pluginsDir: string | undefined;
   private defaultSilenceWindowSeconds: number;
   private tmuxOptionDefaults: TmuxOptionDefaultsApplier | null;
+  private createFolder: ((path: string) => void) | null;
   private paneExit: PaneCutoverTiming;
+  private listProcesses?: NativeProcessLister;
 
   constructor(deps: NodeLauncherDeps) {
     // Hard runtime invariant: all domain services must share the same db handle.
@@ -126,12 +169,14 @@ export class NodeLauncher {
     this.sessionRegistry = deps.sessionRegistry;
     this.eventBus = deps.eventBus;
     this.tmuxAdapter = deps.tmuxAdapter;
+    this.listProcesses = deps.listProcesses;
     this.transcriptStore = deps.transcriptStore ?? null;
     this.sessionEnv = compactEnv(deps.sessionEnv ?? {});
     this.runtimeSessionEnv = deps.runtimeSessionEnv ?? {};
     this.pluginsDir = deps.pluginsDir;
     this.defaultSilenceWindowSeconds = deps.defaultSilenceWindowSeconds ?? 3;
     this.tmuxOptionDefaults = deps.tmuxOptionDefaults ?? null;
+    this.createFolder = deps.createFolder ?? null;
     this.paneExit = deps.paneExit ?? { pollMs: 100, timeoutMs: 3_000, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) };
   }
 
@@ -175,7 +220,8 @@ export class NodeLauncher {
 
     // 2. Derive or validate session name
     const sessionName = opts?.sessionName ?? deriveSessionName(rig.rig.name, logicalId);
-    if (!validateSessionName(sessionName)) {
+    const keptBoundName = opts?.keepsBoundSessionName === true && opts.sessionName !== undefined && boundSessionNameProblem(sessionName) === null;
+    if (!validateSessionName(sessionName) && !keptBoundName) {
       return {
         ok: false,
         code: "invalid_session_name",
@@ -210,6 +256,13 @@ export class NodeLauncher {
     const additionPluginDirs = seatLaunchAdditionsForLaunch(this.db, node.id).additions?.pluginDirs ?? [];
     const codexCorePluginDir = seatCodexCorePluginDir(node, this.db, opts?.pluginPaths, this.pluginsDir);
     const sessionCwd = opts?.cwd ?? node.cwd ?? undefined;
+    // A spec's member starts in the folder it declares: one that isn't there yet is created before the terminal starts,
+    // as the kernel creates its own. A failure is named and the launch goes on, in tmux's fallback folder.
+    const cwdNotes: string[] = [];
+    if (opts?.createCwd && sessionCwd && isAbsolute(sessionCwd) && this.createFolder) {
+      try { this.createFolder(sessionCwd); }
+      catch (err) { cwdNotes.push(`${logicalId}'s working directory ${sessionCwd} couldn't be created: ${(err as Error).message}`); }
+    }
     const launchEnv = (oneOff?: SeatEnv) => compactEnv({
       OPENRIG_NODE_ID: node.id,
       OPENRIG_SESSION_NAME: sessionName,
@@ -221,7 +274,9 @@ export class NodeLauncher {
       // The launch project of a seat that loads the plugin, so a Claude started elsewhere inside the seat is not taken for it.
       // For a Codex seat it is also the selection signal its plugin hooks check, beside the interpreter they run with.
       [SEAT_PROJECT_DIR_ENV]: corePluginDir || codexCorePluginDir ? sessionCwd : undefined,
-      [SEAT_NODE_ENV]: corePluginDir || codexCorePluginDir ? process.execPath : undefined,
+      [SEAT_NODE_ENV]: corePluginDir || codexCorePluginDir ? durableNodeExecutable() : undefined,
+      // #3328: every seat, whatever its plugins: the folder this terminal starts in (the -c below).
+      ...launchDirEnv(sessionCwd),
       OPENRIG_OCCUPANT_GENERATION: occupantGeneration ?? undefined,
     });
     const openRigEnv = launchEnv(opts?.env);
@@ -229,23 +284,29 @@ export class NodeLauncher {
       return { ok: false, code: "selection_changed", message: "The selected node or history changed before launch." };
     }
     const tmuxResult = opts?.keepPane
-      ? await this.takeOverPane(sessionName, opts.keepPane, sessionCwd, openRigEnv, node.id)
-      : await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv);
+      ? await this.takeOverPane(sessionName, opts.keepPane, sessionCwd, openRigEnv, node.id, node.runtime ?? null, opts.standby, opts.emptyShellRecheck)
+      // #3253: the launch mode is passed only when there is one, so a launch without it calls createSession as before.
+      : opts?.processLimitsMode
+        ? await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv, { processLimitsMode: opts.processLimitsMode })
+        : await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv);
     if (!tmuxResult.ok) {
-      return { ok: false, code: tmuxResult.code, message: tmuxResult.message };
+      return { ok: false, code: tmuxResult.code, message: tmuxResult.message,
+        ...(tmuxResult.retryable !== undefined ? { retryable: tmuxResult.retryable } : {}),
+        ...(tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}),
+        ...failedLaunchWarnings(tmuxResult) };
     }
     // A replacement during the awaited terminal creation must never receive
     // this attempt's new session row. The pane's present owner cannot be
     // proved after this await, so leave it for reconciliation rather than
     // killing a same-name replacement.
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during terminal creation. The terminal outcome needs inspection." };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during terminal creation. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
     }
     // The kept pane's process has ended in place and a bare shell runs there; nothing has launched into it yet.
     if (opts?.keepPane) coreCopyNotes.push(...retireCoreCopies());
 
     // The session's own non-fatal warnings (#771: the parent-session identity cleanup).
-    const launchWarnings: string[] = [...coreCopyNotes, ...(tmuxResult.warnings ?? [])];
+    const launchWarnings: string[] = [...coreCopyNotes, ...cwdNotes, ...(tmuxResult.warnings ?? [])];
 
     // A one-off `rig up --env` value is on the first pane's command line and, because that is how
     // `new-session -e` works, in the session environment, which a respawned pane (a handover
@@ -266,7 +327,7 @@ export class NodeLauncher {
     // that same transaction rather than carrying an unexplained NULL forward.
     const paneObservation = opts?.keepPane ? { ok: true as const, pane: opts.keepPane } : await observeSolePane(this.tmuxAdapter, sessionName);
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during pane observation. The terminal outcome needs inspection." };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during pane observation. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
     }
 
     // 3a2. OPR.0.4.6.02 S1 — apply the daemon's tmux option defaults to the
@@ -301,7 +362,7 @@ export class NodeLauncher {
 
     // 4. DB transaction: session + binding + event (atomic)
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed before registration. The terminal outcome needs inspection." };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
     }
     let persistedEvent: PersistedEvent;
     let createdSessionId: string | null = null;
@@ -315,6 +376,7 @@ export class NodeLauncher {
           sessionName,
           opts?.occupantKind ?? "initial",
           occupantGeneration,
+          { keptBoundName, ...(sessionCwd ? { launchedCwd: sessionCwd } : {}) },
         );
         createdSessionId = session.id;
         this.sessionRegistry.updateStatus(session.id, "running");
@@ -338,8 +400,10 @@ export class NodeLauncher {
           sessionName,
         });
       });
-      const event = txn();
-      if (!event) return { ok: false, code: "selection_changed_after_creation", message: "The selected node gained another occupant before registration. The terminal outcome needs inspection." };
+      // #4665's class: the registration reads (the selection, the address) before it writes, so it reserves the writer first. A
+      // write another connection commits in between would otherwise fail this one on a stale snapshot ("database is locked").
+      const event = txn.immediate();
+      if (!event) return { ok: false, code: "selection_changed_after_creation", message: "The selected node gained another occupant before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
       persistedEvent = event;
     } catch (err) {
       // DB failed — best-effort tmux cleanup
@@ -350,6 +414,8 @@ export class NodeLauncher {
         ok: false,
         code: "db_error",
         message: err instanceof Error ? err.message : String(err),
+        // #3870: a kept pane stays, so its takeover's warnings still describe it; a created session was just removed.
+        ...(opts?.keepPane ? failedLaunchWarnings(tmuxResult) : {}),
       };
     }
 
@@ -371,29 +437,61 @@ export class NodeLauncher {
       session: session!,
       binding: binding!,
       warnings: launchWarnings.length > 0 ? launchWarnings : undefined,
+      ...(tmuxResult.ok && "processLimits" in tmuxResult && tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}),
     };
   }
 
   /** A kept pane's takeover, as a handover's cutover does it: its process ends in place (the pane survives it, with its
-   *  scrollback), then a shell starts in it with this launch's environment, for the runtime to launch into. Nothing is
-   *  touched when the pane isn't in the session. */
-  private async takeOverPane(sessionName: string, pane: string, cwd: string | undefined, env: Record<string, string>, nodeId: string):
-    Promise<{ ok: true; warnings?: string[] } | { ok: false; code: string; message: string }> {
+   *  scrollback; #3901: a Claude Code or Codex occupant exits through its own shutdown first), then a shell starts in it
+   *  with this launch's environment, for the runtime to launch into. Nothing is touched when the pane isn't in the session. */
+  private async takeOverPane(sessionName: string, pane: string, cwd: string | undefined, env: Record<string, string>, nodeId: string,
+    runtime: string | null, standby?: import("./seat-standby.js").StandbyStop, emptyShellRecheck?: boolean):
+    Promise<{ ok: true; warnings?: string[]; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
+      | { ok: false; code: string; message: string; retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem;
+        warnings?: string[] }> {
     let panes: Array<{ id: string }> = [];
     try { panes = await this.tmuxAdapter.listPanes(sessionName); } catch { /* an unreadable session holds no pane to keep */ }
-    if (!panes.some((candidate) => candidate.id === pane)) {
+    // #3901: the pane's terminal (its session's immutable id and the tmux server), which the stop's effects are held to.
+    const terminal = this.tmuxAdapter.paneTerminal ? await this.tmuxAdapter.paneTerminal(pane) : undefined;
+    if (!panes.some((candidate) => candidate.id === pane) || (terminal && terminal.sessionName !== sessionName)) {
       return { ok: false, code: "pane_not_found", message: `Pane ${pane} isn't in tmux session "${sessionName}", so nothing was stopped.` };
     }
+    // #3253: the seat's scope is checked before the running process is ended, so the respawn after the stop reuses that
+    // check. The respawn runs in recovery mode: a limit never stops the takeover after the stop, and a warning that it
+    // went on without the limit is logged only once it has.
+    await this.tmuxAdapter.seatProcessLimitsRecoveryPlan?.(nodeId);
     // The guard resolves the selected seat before writing to its immutable pane id.
     const inputTarget = this.tmuxAdapter.deliveryGuard ? nodeId : pane;
-    const ended = await terminatePaneInPlace(this.tmuxAdapter, pane, this.paneExit, "The seat's process", inputTarget);
-    if (!ended.ok) return { ok: false, code: "pane_process_not_ended", message: ended.message };
-    const shell = (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
-    const respawned = await this.tmuxAdapter.respawnPane(inputTarget, shell, { ...(cwd ? { cwd } : {}), env });
-    if (!respawned.ok) {
-      return { ok: false, code: "pane_not_respawned", message: `The seat's process in pane ${pane} ended, but a shell couldn't start there: ${respawned.message}` };
+    if (standby) {
+      if (standby.nodeId !== nodeId || standby.session !== sessionName || standby.pane !== pane
+        || await this.tmuxAdapter.standbyPaneIdentity(standby, true) !== standby.identity) {
+        return { ok: false, code: "pane_not_found", message: "The recorded standby pane is not the same dead pane; nothing was started." };
+      }
+    } else {
+      // #888: a person may have started something in the pane since keep_alive's check. Read here, before the pane is held,
+      // and again inside each of the stop's signals, just before its `kill` (terminatePaneInPlace's `onlyIdleShell`).
+      const onlyIdleShell = emptyShellRecheck ? (target: string) => verifyPaneEmptyShell({ target, tmux: this.tmuxAdapter,
+        ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) }) : undefined;
+      if (onlyIdleShell && !await onlyIdleShell(pane)) {
+        return { ok: false, code: "pane_not_empty", message: `Pane ${pane} couldn't be confirmed to hold only its idle shell (something runs there, or it couldn't be read), so nothing was stopped.` };
+      }
+      const ended = await terminatePaneInPlace(this.tmuxAdapter, pane, this.paneExit, "The seat's process", inputTarget,
+        { runtime, ...(terminal !== undefined ? { terminal } : {}), ...(onlyIdleShell ? { onlyIdleShell } : {}) });
+      if (!ended.ok) return { ok: false, code: ended.code ?? "pane_process_not_ended", message: ended.message };
     }
-    return { ok: true, ...(respawned.warnings ? { warnings: respawned.warnings } : {}) };
+    // #3870: the session's copy of the seat-folder variables follows this launch, as `env` gives them to the pane, so a later
+    // bare respawn or a new pane doesn't start from the previous occupant's folder. After it has ended, so a failed stop
+    // leaves the session as it was.
+    const folderWarning = seatFolderEnvWarning(sessionName, await recordSeatFolderEnvInSession(this.tmuxAdapter, sessionName, env));
+    const shell = (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
+    const respawned = await this.tmuxAdapter.respawnPane(inputTarget, shell, { ...(cwd ? { cwd } : {}), env, processLimitsMode: "recovery" });
+    if (!respawned.ok) {
+      return { ok: false, code: "pane_not_respawned", ...(folderWarning ? { warnings: [folderWarning] } : {}),
+        message: `The seat's process in pane ${pane} ended, but a shell couldn't start there: ${respawned.message}` };
+    }
+    const warnings = [...(folderWarning ? [folderWarning] : []), ...(respawned.warnings ?? [])];
+    return { ok: true, ...(warnings.length ? { warnings } : {}),
+      ...(respawned.ok && respawned.processLimits ? { processLimits: respawned.processLimits } : {}) };
   }
 
   /**
@@ -417,6 +515,13 @@ export class NodeLauncher {
     }
     return failed;
   }
+}
+
+/** #3870: the terminal step's warnings (a kept-pane takeover's folder warning) for a launch that then fails. Reads the field
+ *  without `in`, so a result that isn't an object can't throw. */
+function failedLaunchWarnings(result: unknown): { warnings?: string[] } {
+  const warnings = (result as { warnings?: unknown } | null | undefined)?.warnings;
+  return Array.isArray(warnings) && warnings.length ? { warnings } : {};
 }
 
 function compactEnv(input: Record<string, string | undefined>): Record<string, string> {

@@ -1,9 +1,10 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { EventBus } from "../domain/event-bus.js";
 import { StreamCursorExpiredError, type StreamStore } from "../domain/stream-store.js";
 import { listSubscriptions, readPage, subscribe, unsubscribe } from "../domain/stream-subscriptions.js";
-import { ReaderActionError, readerActions, recordReaderAction } from "../domain/stream-reader-actions.js";
+import { ReaderActionError, readerActions, listReaderActions, recordReaderAction, READER_ACTIONS, type ReaderActionKind } from "../domain/stream-reader-actions.js";
+import { streamIntakeRecord } from "../domain/stream-intake.js";
 import { requireSenderIdentity, resolveRecordedProvenance } from "./require-sender-identity.js";
 import { queryLimit } from "./query-limit.js";
 
@@ -90,8 +91,9 @@ export function streamRoutes(): Hono {
     return c.json(item, 201);
   });
 
-  // GET /list — paginated list with filters
-  app.get("/list", (c) => {
+  // Both representations share filtering, ordering, pagination and errors. A separate two-segment
+  // path makes metadata reads safe on older daemons: neither /list nor /:streamItemId can match it.
+  const listItems = (metadataOnly: boolean) => (c: Context) => {
     const parsed = queryLimit(c);
     if (!parsed.ok) return parsed.response;
     const limit = parsed.limit;
@@ -143,7 +145,21 @@ export function streamRoutes(): Hono {
         includeArchived,
         ...(parsedDirection ? { direction: parsedDirection } : {}),
       });
-      return c.json(items);
+      if (!metadataOnly) return c.json(items);
+      // Select fields explicitly: a future body-derived field must not silently enter this response.
+      return c.json(items.map((item) => ({
+        streamItemId: item.streamItemId,
+        tsEmitted: item.tsEmitted,
+        streamSortKey: item.streamSortKey,
+        sourceSession: item.sourceSession,
+        format: item.format,
+        hintType: item.hintType,
+        hintUrgency: item.hintUrgency,
+        hintDestination: item.hintDestination,
+        hintTags: item.hintTags,
+        interrupt: item.interrupt,
+        archivedAt: item.archivedAt,
+      })));
     } catch (err) {
       if (!(err instanceof StreamCursorExpiredError)) throw err;
       let prunedThrough: string | null = null;
@@ -155,7 +171,9 @@ export function streamRoutes(): Hono {
           (prunedThrough ? `--since ${prunedThrough} resumes after the pruned region. ` : "") +
           "Items kept for their references can be older than that, so for all retained history use your own last seen time or an earlier --since." }, 410);
     }
-  });
+  };
+  app.get("/list", listItems(false));
+  app.get("/list/metadata", listItems(true));
 
   // GET /watch — SSE for new stream.emitted events.
   // MUST precede /:streamItemId so the literal `watch` and `sse` paths
@@ -258,9 +276,39 @@ export function streamRoutes(): Hono {
     }
   });
 
+  app.get("/actions/list", (c) => {
+    const parsed = queryLimit(c, { boundIntoSql: false });
+    if (!parsed.ok) return parsed.response;
+    const mode = c.req.query("mode") || "history";
+    if (mode !== "history" && mode !== "current") return c.json({ error: "mode must be history or current" }, 400);
+    const action = c.req.query("action") || undefined;
+    if (action && !READER_ACTIONS.includes(action as ReaderActionKind)) return c.json({ error: "action must be act, decline or duplicate" }, 400);
+    const range: { since?: string; until?: string } = {};
+    for (const key of ["since", "until"] as const) {
+      const raw = c.req.query(key);
+      if (!raw) continue;
+      const value = normalizeIsoTimestamp(raw);
+      if (!value || hasSubMillisecondPrecision(raw)) return c.json({ error: `${key} must be a valid ISO timestamp with at most millisecond precision` }, 400);
+      range[key] = value;
+    }
+    if (range.since && range.until && range.since > range.until) return c.json({ error: "since must not be after until" }, 400);
+    return c.json(listReaderActions(getStore(c).db, { mode, limit: parsed.limit, ...range,
+      action: action as ReaderActionKind | undefined, streamItemIds: c.req.queries("streamItemId"),
+      hintTag: c.req.query("hintTag") || undefined, sourceSession: c.req.query("sourceSession") || undefined,
+      readerSession: c.req.query("readerSession") || undefined, afterActionId: c.req.query("afterActionId") || undefined }));
+  });
+
   app.get("/:streamItemId/actions", (c) => {
     const id = c.req.param("streamItemId");
     return c.json({ streamItemId: id, ...readerActions(getStore(c).db, id) });
+  });
+
+  // Where intake recorded the item, if it did: the row it opened or the pending row it was added to (null for neither).
+  app.get("/:streamItemId/intake", (c) => {
+    const store = getStore(c);
+    const item = store.getById(c.req.param("streamItemId"));
+    if (!item) return c.json({ error: "stream item not found" }, 404);
+    return c.json({ streamItemId: item.streamItemId, intake: streamIntakeRecord(store.db, item) });
   });
 
   // GET /:streamItemId — fetch one

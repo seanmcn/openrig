@@ -20,6 +20,8 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 describe("a community harness from a data preset", () => {
   let scaffold: HermeticScaffold;
   let daemon: ScenarioDaemon;
+  // Once the scaffold is handed to spawnScenarioDaemon, a failed start releases it there.
+  let handedOver = false;
   let rigRoot: string;
   let appScript: string;
   let rigId: string;
@@ -64,12 +66,16 @@ describe("a community harness from a data preset", () => {
     mkdirSync(previousDir);
     writeFileSync(join(previousDir, "legacy-only.yaml"), "format: 1\nname: legacy-only\ncommand: node -e 0\nmaintainer: Example Maintainer\n");
     writePreset("codex.yaml", ["format: 1", "name: codex", "command: node -e 0", "maintainer: someone", ""].join("\n"));
+    handedOver = true;
     daemon = await spawnScenarioDaemon(scaffold, { rigBin });
   }, 120_000);
 
   afterAll(async () => {
     try { if (daemon) for (const r of ["community-harness-rig", "free-rig", "first-input-rig", "wrapped-plain-rig", "wrapped-runner-rig"]) await rig(["down", r, "--json", "--force"]); }
-    finally { await daemon?.stop(); }
+    finally {
+      await daemon?.stop();
+      if (!handedOver) scaffold?.cleanup();
+    }
   }, 60_000);
 
   function recordingWrapper(name: string) {
@@ -270,11 +276,12 @@ exec "$@"
     expect(all.map((n: { rigName: string }) => n.rigName)).not.toContain("missing-app-rig");
   }, 90_000);
 
-  it("keeps an app's seat a community harness after its preset is removed, across a daemon restart and a snapshot", async () => {
+  it("keeps a removed preset recorded, rolls back its failed launch, and recovers after the preset returns", async () => {
     // A fresh start while the preset is installed: this occupant was launched for the app.
     const fresh = await rig(["up", "community-harness-rig", "--existing", "--fresh", "work.worker", "--json"], 120_000);
     expect(JSON.parse(fresh.stdout).nodes, fresh.stdout).toEqual([expect.objectContaining({ logicalId: "work.worker", status: "fresh-primed" })]);
     await until(async () => capture(), text => text.includes("synth-harness 1.0 started"));
+    const savedPreset = readFileSync(join(presetDir(), "synth-harness.yaml"), "utf8");
     rmSync(join(presetDir(), "synth-harness.yaml"));
     await daemon.restart();
     const seat = await until(node, n => n.identityVerdict?.verdict === "unconfirmed", 30_000);
@@ -295,9 +302,20 @@ exec "$@"
     expect(() => capture()).toThrow();
     const again = await rig(["up", "community-harness-rig", "--existing", "--fresh", "work.worker", "--json"], 120_000);
     expect(again.stdout + again.stderr).toContain("Harness not started: no synth-harness runtime adapter for work.worker.");
-    expect(capture()).not.toContain("synth-harness 1.0 started");
-    expect((await node()).communityHarness.presetError).toContain(`no community harness preset named "synth-harness" is installed`);
+    expect(() => capture()).toThrow();
+    const unavailable = await node();
+    expect(unavailable.sessionStatus).not.toBe("running");
+    expect(unavailable.communityHarness.presetError).toContain(`no community harness preset named "synth-harness" is installed`);
     expect(readFileSync(join(rigRoot, "community-harness-rig.yaml"), "utf-8")).toContain("runtime: synth-harness");
+    // Removing a preset makes the adapter unavailable. Cleanup leaves no live shell, but the earlier selection
+    // still lets the seat recover through the supported fresh-launch path once the preset is restored.
+    writePreset("synth-harness.yaml", savedPreset);
+    await daemon.restart();
+    const recovered = await rig(["seat", "launch", session, "--fresh", "--reason", "Recover after restoring the preset.", "--json"], 120_000);
+    expect(recovered.code, recovered.stdout + recovered.stderr).toBe(0);
+    expect(await until(async () => capture(), text => text.includes("synth-harness 1.0 started"))).toContain("app> ");
+    expect(await node()).toMatchObject({ runtime: "synth-harness", sessionStatus: "running",
+      communityHarness: { harness: "synth-harness" } });
   }, 300_000);
 
   /** Self-attach from a new pane on the private tmux server, the way a person runs `rig attach --self`. */
@@ -330,13 +348,13 @@ exec "$@"
     await sleep(4_000);
     await check();
     // A relaunch doesn't start the same-named app in its place. The self-attached session is the person's own terminal,
-    // which OpenRig didn't create, so rig down leaves it running and says so (exit 2) instead of stopping a terminal it can't
-    // show is the seat's.
+    // which OpenRig didn't start, so rig down releases its seat, as rig unclaim does, names it, and leaves the terminal
+    // running. The one session it stops is the rig's own launched worker.
     const down = await rig(["down", "free-rig", "--json", "--force"]);
-    expect(down.code, JSON.stringify(down)).toBe(2);
-    expect(JSON.parse(down.stdout).errors).toEqual([expect.stringMatching(
-      /^Kill failed for session '[^']+': '[^']+' was left running: its tmux session \$\d+ doesn't carry this seat's OpenRig marker/)]);
-    // The manual path it names: the person stops their own terminal on the daemon's server, then runs rig down again.
+    expect(down.code, JSON.stringify(down)).toBe(0);
+    expect(JSON.parse(down.stdout)).toMatchObject({ errors: [], released: ["free-seat"], sessionsKilled: 1 });
+    execFileSync("tmux", ["-S", scaffold.tmuxSocketPath, "has-session", "-t", "=free-seat"], { env: scaffold.env as NodeJS.ProcessEnv });
+    // The person stops their own terminal when they choose; a later rig down then has nothing left to stop or release.
     execFileSync("tmux", ["-S", scaffold.tmuxSocketPath, "kill-session", "-t", "=free-seat"], { env: scaffold.env as NodeJS.ProcessEnv });
     const again = await rig(["down", "free-rig", "--json", "--force"]);
     expect(JSON.parse(again.stdout).errors, JSON.stringify(again)).toEqual([]);

@@ -1,6 +1,8 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import http from "node:http";
-import { DaemonClient, DaemonConnectionError, formatDaemonHostForUrl } from "../src/client.js";
+import { DaemonClient, DaemonConnectionError, RemoteOutcomeUnconfirmedError, formatDaemonHostForUrl, remoteDaemonClient, requestMayHaveArrived } from "../src/client.js";
+import { classifyHttpError } from "../src/host-registry.js";
+import { runRemoteHttpOp } from "../src/remote-host-ops.js";
 
 // Lightweight test server that echoes request info as JSON
 function createEchoServer(): { server: http.Server; port: number; close: () => Promise<void> } {
@@ -78,6 +80,18 @@ describe("DaemonClient", () => {
   it("constructs correct URLs from base", () => {
     const client = new DaemonClient("http://localhost:9999");
     expect(client.baseUrl).toBe("http://localhost:9999");
+  });
+
+  it.each(["/", "//", "/prefix/"])("registered remote URLs ending in %s reach the intended API route", async (suffix) => {
+    const url = `${baseUrl}${suffix}`;
+    const prefix = suffix.startsWith("/prefix") ? "/prefix" : "";
+    for (const method of ["GET", "POST"] as const) {
+      const result = await runRemoteHttpOp("remote", method, "/api/rigs", method === "POST" ? { name: "team" } : undefined, {
+        clientFactory: (base) => new DaemonClient(base),
+        hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "remote", transport: "http", url }] } }),
+      }, {});
+      expect(result).toMatchObject({ ok: true, data: { method, path: `${prefix}/api/rigs` } });
+    }
   });
 
   // Issue #425: bare IPv6 literals must bracket for URL hosts.
@@ -167,6 +181,46 @@ describe("DaemonClient", () => {
     expect(res.data.url).toContain("/api/rigs");
   });
 
+  describe("a per-call timeout past the 5 s default, on a controlled clock", () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    // The shipped default wait is 5 s. A call that asks for 6 s must be allowed all 6 s, so the daemon's own slow answers
+    // (a send to a remote host, a usage refresh) are not cut at the default. The answer comes at 5.5 s: a client that
+    // capped the call's timeout at the default would abort at 5 s and never see it.
+    it("keeps a request open past the default wait and takes an answer that arrives inside the extended one", async () => {
+      vi.useFakeTimers();
+      const answersAt5500: typeof fetch = ((_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(() => resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } })), 5_500);
+        init?.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(init.signal?.reason ?? new Error("aborted")); }, { once: true });
+      })) as typeof fetch;
+      const client = new DaemonClient("http://localhost:9999", { fetchImpl: answersAt5500 });
+
+      const call = client.get<{ ok: boolean }>("/api/rigs", { timeoutMs: 6_000 });
+      const settled = call.then((r) => r, (e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(5_600);
+      const got = await settled;
+      expect(got).not.toBeInstanceOf(Error);
+      expect((got as { data: { ok: boolean } }).data.ok).toBe(true);
+    });
+
+    it("still gives up at the extended wait when no answer comes", async () => {
+      vi.useFakeTimers();
+      const never: typeof fetch = ((_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+      })) as typeof fetch;
+      const client = new DaemonClient("http://localhost:9999", { fetchImpl: never });
+
+      const settled = client.get("/api/rigs", { timeoutMs: 6_000 }).then(() => undefined, (e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(5_900);
+      let early = true;
+      void settled.then(() => { early = false; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(early).toBe(true);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await settled).toBeInstanceOf(DaemonConnectionError);
+    });
+  });
+
   // Test 5: Client uses OPENRIG_URL env, falls back to http://127.0.0.1:7433
   it("uses OPENRIG_URL env when set, falls back to http://127.0.0.1:7433", () => {
     // Default (no env)
@@ -230,5 +284,26 @@ describe("DaemonClient", () => {
 
     expect(res.status).toBe(200);
     expect(res.data).toBe("schema_version: 1\nname: test-rig\n");
+  });
+});
+
+describe("a remote's 202 unconfirmed (the daemon's convention: ok false, outcome unconfirmed)", () => {
+  const answer = (status: number, body: unknown) => (async () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+  const unconfirmed = { ok: false, outcome: "unconfirmed", error: "the channel dropped with the request in flight" };
+  it("a remote client throws it for every read and write, so no caller takes it as success or an empty result", async () => {
+    const remote = remoteDaemonClient((base) => new DaemonClient(base, { fetchImpl: answer(202, unconfirmed) }), "http://127.0.0.1:7433/api/hosts/mini/via");
+    for (const call of [() => remote.get("/api/ps"), () => remote.post("/api/queue/create", {}), () => remote.getText("/api/x")]) {
+      const err = await call().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(RemoteOutcomeUnconfirmedError);
+      expect((err as Error).message).toBe("the channel dropped with the request in flight");
+      expect(requestMayHaveArrived(err)).toBe(true);
+      expect(classifyHttpError(err)).toBe("remote-outcome-unknown");
+    }
+  });
+  it("a plain 202 from a remote, and any 202 from this machine's own daemon, are answers as before", async () => {
+    const remote = remoteDaemonClient((base) => new DaemonClient(base, { fetchImpl: answer(202, { ok: true, queued: true }) }), "http://h:7433");
+    expect((await remote.get("/api/x")).data).toEqual({ ok: true, queued: true });
+    const local = new DaemonClient("http://localhost:9999", { fetchImpl: answer(202, unconfirmed) });
+    expect((await local.post("/api/x", {})).status).toBe(202);
   });
 });

@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { runningShippedSpecsRoot } from "../src/domain/builtin-startup-files.js";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
+import { replaceFile } from "../src/adapters/replace-file.js";
+import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { PiRuntimeAdapter } from "../src/adapters/pi-runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -66,14 +69,21 @@ describe("contained Claude restore activity resources", () => {
       exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8"),
       writeFile: (p, text) => { writes.push({ file: p, text }); fs.writeFileSync(p, text); },
       mkdirp: p => { fs.mkdirSync(p, { recursive: true }); },
-      copyFile: fs.copyFileSync, statMode: p => fs.statSync(p).mode, chmod: fs.chmodSync,
+      // Match production: the collector requests atomicOnly and verifies the staged regular file before settings.
+      copyFile: replaceFile,
+      regularFileSize: p => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
+      statMode: p => fs.statSync(p).mode, chmod: fs.chmodSync,
       homedir: path.join(root, "home"),
     };
     tmux = {
       createSession: vi.fn(async () => ({ ok: true })), killSession: vi.fn(async () => ({ ok: true })),
       sendText: vi.fn(async () => ({ ok: true })), sendKeys: vi.fn(async () => ({ ok: true })),
       getPaneCommand: vi.fn(async () => "claude"), capturePaneContent: vi.fn(async () => ""),
-      listSessions: async () => [], listWindows: async () => [], listPanes: async () => [],
+      getPanePid: vi.fn(async () => 4242),
+      listSessions: async () => [], listWindows: async () => [],
+      // Startup has a live local runtime. Exact joined-resume proof still has
+      // no native conversation evidence, as the resource tests assert below.
+      listPanes: async () => [{ id: "%1", index: 0, cwd, width: 80, height: 24, active: true }],
       hasSession: async () => false,
     } as unknown as TmuxAdapter;
     const collector = path.join(root, "collector.cjs");
@@ -166,19 +176,25 @@ describe("contained Claude restore activity resources", () => {
     expect(tmux.sendText).not.toHaveBeenCalled();
     expect(fs.existsSync(path.join(cwd, "CLAUDE.md"))).toBe(false);
     if (pod) expect(adapter.launchHarness).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ resumeToken: token }));
+    expect(fs.readFileSync(contextCollectorPath(path.join(root, "state")), "utf8")).toBe("// inert collector fixture\n");
+    expect(settings().statusLine.command).toContain(contextCollectorPath(path.join(root, "state")));
     const beforePoll = owned(); const writeCount = writes.filter(w => w.file === settingsPath).length;
     const monitor = new ContextMonitor(db, new ContextUsageStore(db, { stateDir: path.join(root, "state"), codexHome: path.join(root, "codex") }), adapter);
-    // The collector's status line is already in place, so the poll writes nothing and the hooks stay as they are.
+    // A managed launch owns its collector. Even a stale project setting is left alone by the poll.
+    const staleSettings = JSON.stringify({ ...settings(), statusLine: { type: "command", command: "node /old/.openrig/context-collector.cjs /old/ctx /old/prov" } });
+    fs.writeFileSync(settingsPath, staleSettings);
     await monitor.pollOnce();
     expect(writes.filter(w => w.file === settingsPath).length).toBe(writeCount);
+    expect(fs.readFileSync(settingsPath, "utf8")).toBe(staleSettings);
+    // Adopting a session in the same folder does refresh its collector, preserving the hooks and user settings.
+    const adopted = rigs.addNode(f.rig.id, "adopted", { runtime: "claude-code", cwd });
+    registry.registerClaimedSession(adopted.id, "adopted@restore");
+    await monitor.pollOnce(); monitor.stop();
+    expect(writes.filter(w => w.file === settingsPath).length).toBe(writeCount + 1);
+    expect(settings().statusLine.command).toContain(contextCollectorPath(path.join(root, "state")));
     expect(owned()).toEqual(beforePoll);
     expect(settings().hooks.Stop).toContainEqual(userHook);
     expect(settings().env).toEqual(originalSettings.env);
-    // A poll that does refresh the status line (here a stale collector command) keeps the selected hooks in its write.
-    fs.writeFileSync(settingsPath, JSON.stringify({ ...settings(), statusLine: { type: "command", command: "node /old/.openrig/context-collector.cjs /old/ctx /old/prov" } }));
-    await monitor.pollOnce(); monitor.stop();
-    expect(writes.filter(w => w.file === settingsPath).length).toBe(writeCount + 1);
-    expect(owned()).toEqual(beforePoll);
     expect(writes.filter(w => w.file === settingsPath).every(w => owned(JSON.parse(w.text)).length > 0)).toBe(true);
   });
 
@@ -456,6 +472,24 @@ describe("contained Claude restore activity resources", () => {
     }
     expect(result.result.warnings.some((w) => w.startsWith("Restore activity hooks:"))).toBe(false);
     expect(result.result.nodes[0].restoreGaps).toBeUndefined();
+  });
+
+  // Restore reads a saved hooks resource from the running install, as replay does (#261). A seat saved under another
+  // install (an older version, or one under a home that moved) gets this install's resource instead of a path that's gone.
+  it("projects a saved hooks resource from the running install when it was saved under another install", async () => {
+    const oldSpecs = "/old/lib/node_modules/@openrig/cli/daemon/specs";
+    const shipped = { category: "runtime_resource", resourceType: "claude_activity_hooks", effectiveId: "shared:claude-activity-hooks",
+      sourceSpec: "shared", sourcePath: `${oldSpecs}/agents/shared`, resourcePath: "runtime/claude-activity-hooks.json",
+      absolutePath: `${oldSpecs}/agents/shared/runtime/claude-activity-hooks.json`, mergeStrategy: "managed_block" };
+    const f = seed(false, false, "claude-code", true, cwd, [shipped] as never);
+    const project = vi.spyOn(adapter, "project");
+    const result = await restore(f, adapter);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const savedCall = project.mock.calls.find(([plan]) => plan.entries.some((e) => e.resourceType === "claude_activity_hooks"));
+    expect(savedCall?.[0].entries.find((e) => e.resourceType === "claude_activity_hooks")?.absolutePath)
+      .toBe(path.join(runningShippedSpecsRoot(), "agents", "shared", "runtime", "claude-activity-hooks.json"));
+    expect(result.result.warnings.filter((w) => w.startsWith("Restore activity hooks:"))).toEqual([]);
   });
 
   // CodeRabbit follow-up on #2373: the legacy resume adapter must receive the

@@ -36,7 +36,8 @@ export function makeDiscordInboundFilePort(opts: { mediaDir: string; fetchImpl?:
   const fetchImpl = opts.fetchImpl ?? (fetch as FetchImpl);
   const maxBytes = opts.maxBytes ?? INBOUND_FILE_MAX_BYTES;
   return {
-    async transfer(files, eventTs, eventChannel) {
+    async transfer(files, origin) {
+      const { channelId: eventChannel, messageTs: eventTs } = origin;
       const stored: StoredInboundFile[] = [];
       const failed: FailedInboundFile[] = [];
       fs.mkdirSync(opts.mediaDir, { recursive: true });

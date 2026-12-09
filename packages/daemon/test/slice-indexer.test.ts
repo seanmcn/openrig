@@ -33,7 +33,7 @@ import { coreSchema } from "../src/db/migrations/001_core_schema.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
 import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
-import { SliceIndexer, parseFrontmatter } from "../src/domain/slices/slice-indexer.js";
+import { SliceIndexer, parseFrontmatter, sliceStatusBucket } from "../src/domain/slices/slice-indexer.js";
 
 function makeTempDirs(): { slicesRoot: string; dogfoodRoot: string } {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "slice-indexer-test-"));
@@ -708,6 +708,70 @@ describe("PL-slice-story-view-v0 SliceIndexer", () => {
       expect(indexer.list()).toHaveLength(1);
       indexer.invalidate();
       expect(indexer.list()).toHaveLength(2);
+    });
+
+
+    it.each(["listing", "slice aliases", "mission aliases"] as const)(
+      "keeps a plain %s key and its walk on the same root snapshot",
+      (kind) => {
+        const rootA = path.join(cleanup, "target-a");
+        const rootB = path.join(cleanup, "target-b");
+        for (const [root, suffix, status] of [[rootA, "A", "active"], [rootB, "B", "blocked"]] as const) {
+          writeSlice(root, "m", {
+            "README.md": "---\nid: M." + suffix + "\n---\n# Mission",
+            "slices/s/README.md": "---\nid: S." + suffix + "\nstatus: " + status + "\n---\n# Slice",
+          });
+        }
+        const link = path.join(cleanup, "root-link");
+        fs.symlinkSync(rootA, link, "dir");
+        const indexer = new SliceIndexer({ slicesRoot: link, dogfoodEvidenceRoot: null, db });
+        const capturedA = indexer.captureConfiguredRoots();
+        const read = () => kind === "listing" ? indexer.list().map((s) => s.status)
+          : kind === "slice aliases" ? indexer.sliceTagKeys("s") : indexer.missionTagKeys("m");
+        const expected = (suffix: "A" | "B") => kind === "listing" ? [suffix === "A" ? "active" : "blocked"]
+          : kind === "slice aliases" ? ["s", "S." + suffix] : ["m", "M." + suffix];
+        // Repoint immediately after key construction, before the walk; no timing race in the test.
+        const internals = indexer as unknown as { rootsCacheKey(): string };
+        const key = internals.rootsCacheKey.bind(indexer);
+        const spy = vi.spyOn(internals, "rootsCacheKey").mockImplementationOnce(() => {
+          const value = key();
+          fs.unlinkSync(link);
+          fs.symlinkSync(rootB, link, "dir");
+          return value;
+        });
+        try {
+          expect(read()).toEqual(expected("A"));
+          expect(indexer.withCapturedRoots(capturedA, read)).toEqual(expected("A"));
+          if (kind === "listing") {
+            expect(indexer.withCapturedRoots(capturedA, () => indexer.physicalPathFor(path.join(link, "m/slices/s"))))
+              .toBe(path.join(rootA, "m/slices/s"));
+          }
+          expect(read()).toEqual(expected("B"));
+          if (kind === "listing") {
+            expect(indexer.physicalPathFor(path.join(link, "m/slices/s"))).toBe(path.join(rootB, "m/slices/s"));
+          }
+        } finally {
+          spy.mockRestore();
+        }
+      },
+    );
+
+    // /api/slices builds its listing inside a captured-roots operation and /api/missions/:id calls list() directly.
+    // With a cache key per kind of caller, each route rebuilt the listing the other had just cached, so opening a
+    // mission view and the slices view in turn paid a full rebuild every time.
+    it("a plain list() and a captured-roots list() share one cached listing while the roots are the same", () => {
+      writeSlice(slicesRoot, "x", { "README.md": "---\n---\n# X" });
+      const indexer = new SliceIndexer({ slicesRoot, dogfoodEvidenceRoot: null, db });
+      const captured = () => indexer.withCapturedRoots(indexer.captureConfiguredRoots(), () => indexer.list());
+      const first = captured();
+      expect(first).toHaveLength(1);
+      writeSlice(slicesRoot, "y", { "README.md": "---\n---\n# Y" });
+      // Served from the listing the captured read cached, not rebuilt: still 1.
+      expect(indexer.list()).toBe(first);
+      expect(captured()).toBe(first);
+      indexer.invalidate();
+      expect(indexer.list()).toHaveLength(2);
+      expect(captured()).toHaveLength(2);
     });
   });
 
@@ -1581,5 +1645,48 @@ describe("qitem-18110994 — membership build integrity + scoping", () => {
     expect(standalone, "narrowing reads must not move the eligibility verdict").toEqual(fullScope);
     expect(standalone.sort(), "own-name + explicit-rail retained; mission/default rail excluded")
       .toEqual(["q-by-name", "q-by-rail"]);
+  });
+});
+
+describe("#2727 in-place slice closure bucketing", () => {
+  let db: Database.Database;
+  let tmpRoot: string;
+
+  beforeEach(() => {
+    db = createDb();
+    migrate(db, [coreSchema, eventsSchema, streamItemsSchema, queueItemsSchema]);
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "slice-indexer-2727-"));
+  });
+
+  afterEach(() => {
+    db.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("maps only the closed-<reason> words to closed, keeps done/shipped/promoted/bare-closed in done, and leaves bare wontfix/deferred/superseded/stale reading active", () => {
+    for (const word of ["closed-deferred", "closed-superseded", "closed-wontfix", "closed-stale"]) {
+      expect(sliceStatusBucket(word), word).toBe("closed");
+    }
+    for (const word of ["done", "shipped", "shipped-to-release-0.7", "promoted", "closed", "phase-a-closed-locally-promoted"]) {
+      expect(sliceStatusBucket(word), word).toBe("done");
+    }
+    for (const word of ["deferred", "superseded", "wontfix", "stale"]) {
+      expect(sliceStatusBucket(word), word).toBe("active");
+    }
+  });
+
+  it("indexes in-place non-delivery closed slices as closed rather than done or active", () => {
+    const slicesDir = path.join(tmpRoot, "missions", "m1", "slices");
+    writeSlice(slicesDir, "01-delivered", { "SPEC.md": "---\nstatus: done\n---\n# Delivered\n" });
+    writeSlice(slicesDir, "02-deferred", { "SPEC.md": "---\nstatus: closed-deferred\n---\n# Deferred\n" });
+    writeSlice(slicesDir, "03-superseded", { "SPEC.md": "---\nstatus: closed-superseded\n---\n# Superseded\n" });
+    writeSlice(slicesDir, "04-active", { "SPEC.md": "---\nstatus: active\n---\n# Active\n" });
+
+    const indexer = new SliceIndexer({ slicesRoot: path.join(tmpRoot, "missions"), dogfoodEvidenceRoot: null, db });
+    const byName = new Map(indexer.list().map((s) => [s.name, s]));
+    expect(byName.get("01-delivered")?.status).toBe("done");
+    expect(byName.get("02-deferred")?.status).toBe("closed");
+    expect(byName.get("03-superseded")?.status).toBe("closed");
+    expect(byName.get("04-active")?.status).toBe("active");
   });
 });

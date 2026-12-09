@@ -7,9 +7,6 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
@@ -26,6 +23,7 @@ import { decideDelivery, type DeliveryDecisionInput } from "../src/domain/gatewa
 import { runDeliveryDigestFlush } from "../src/domain/policies/delivery-digest-flush.js";
 import { formatQuietHoldNote, parseQuietHoldNote, QUIET_RELEASE_POLICY, runQuietRelease } from "../src/domain/policies/quiet-release.js";
 import { makeOperatorDeliveryEngine } from "../src/domain/gateway/operator-delivery-engine.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const HUMAN = "human-founder";
 const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
@@ -101,8 +99,7 @@ describe("holding and releasing through the gateway", () => {
   const posts: Array<Record<string, unknown>> = [];
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     prefs = { deliveryClass: "B", availability: "available" };
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => registryWith(prefs) });
     home = mkdtempSync(join(tmpdir(), "quiet-hold-"));
@@ -119,18 +116,24 @@ describe("holding and releasing through the gateway", () => {
       summary: `Choose ${n}`, evidenceRef: `/proof/${n}.md`, transitionNote: "parked" });
     return row;
   }
-  function wire() {
+  function wire(opts: { slackReads?: boolean } = {}) {
     const secrets = join(home, "slack.env");
     writeFileSync(secrets, "SLACK_BOT_TOKEN=xoxb-EXAMPLE-fake\n", { mode: 0o600 });
     saveConfig({ ...DEFAULT_CONFIG, enabled: true, channel: "C-OWNER", secretsEnvFile: secrets }, home);
     return buildSlackGatewayWire({
       home, queueRepo: repo, registry: { loadHumanRegistry: () => registryWith(prefs), resolveSlackHandle }, outboundIntervalMs: 60_000,
       fetchImpl: async (url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         if (String(url).includes("chat.postMessage")) {
-          posts.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          posts.push(body);
           return new Response(JSON.stringify({ ok: true, ts: `1724.9${posts.length}` }), { status: 200, headers: { "content-type": "application/json" } });
         }
-        return new Response(JSON.stringify({ ok: true, messages: [] }), { status: 200, headers: { "content-type": "application/json" } });
+        if (opts.slackReads && String(url).includes("chat.update")) {
+          return new Response(JSON.stringify({ ok: true, ts: body.ts, channel: body.channel }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        // A real workspace answers the dedup's history read with what it posted; every other caller gets the empty read.
+        const messages = opts.slackReads ? posts.map((post, i) => ({ ...post, ts: `1724.9${i + 1}` })) : [];
+        return new Response(JSON.stringify({ ok: true, messages }), { status: 200, headers: { "content-type": "application/json" } });
       },
     });
   }
@@ -322,6 +325,24 @@ describe("holding and releasing through the gateway", () => {
     expect(out).toMatchObject({ dispatched: true, decision: "interrupt" });
     expect(dispatched).toHaveLength(1);
   });
+
+  it("a repeat of a notice whose quiet hours couldn't be read posts again carrying the note, not an edit", async () => {
+    // A repeat is content-equal but a NEW row (the dedup never edits the same ask twice); both are human updates.
+    const notice = () => repo.create({ sourceSession: "author@rig", destinationSession: `${HUMAN}@external`,
+      summary: "Build status", body: "Build failed on main.", humanIntent: "update", nudge: false });
+    const [first, repeat] = [await notice(), await notice()];
+    const w = wire({ slackReads: true });
+    const spy = vi.spyOn(HumanQuietStore.prototype, "quietStateFor").mockImplementation(() => { throw new Error("disk I/O error (test)"); });
+    try {
+      w.startServices?.();
+      w.dispatcher.dispatch(OUTBOUND_OP, `${HUMAN}@external`, await alertFor(first));
+      await settle();
+      w.dispatcher.dispatch(OUTBOUND_OP, `${HUMAN}@external`, await alertFor(repeat));
+      await settle();
+    } finally { spy.mockRestore(); w.stop(); }
+    expect(posts).toHaveLength(2);
+    expect(String(posts[1]!.text)).toContain("couldn't read your quiet hours");
+  });
 });
 
 // ─── After QA: a buffered release re-checked at post time, and quiet per actual recipient in the digest flush ──────
@@ -348,8 +369,7 @@ describe("after QA: changed circumstances and a second person", () => {
   const registry = () => registryOk ? { ok: true as const, entities: order.map(person) } : { ok: false as const, error: "registry unavailable (test)" };
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     order = ["person", "other"];
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: registry as never });
     home = mkdtempSync(join(tmpdir(), "quiet-qa-"));
@@ -1268,8 +1288,7 @@ describe("Capability 3 — relay-bound human reuses quiet hold/release, digest, 
   }
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     home = mkdtempSync(join(tmpdir(), "quiet-relay-"));
     const secretsFile = join(home, "relay.env");
     writeFileSync(

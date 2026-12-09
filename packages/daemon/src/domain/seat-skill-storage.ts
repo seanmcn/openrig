@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { retireDirectPluginCopies, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime } from "./skill-catalog.js";
-import { parseSkillFrontmatter } from "./skill-discovery.js";
+import { findDirectPluginCopies, inspectSkillDirectory, retireDirectPluginCopies, skillTreeDigest, type CatalogSkill, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime } from "./skill-catalog.js";
+import { selectedCorePluginDir } from "./claude-core-plugin-env.js";
+import { parseSkillFrontmatter, type SkillRejection } from "./skill-discovery.js";
 import { MANAGED_BLOCK_APPEND_SEPARATOR, hasEditedManagedBlock, managedBlockText } from "./managed-blocks.js";
 
 // OPR.0.7.0.13 — where a team seat's skills live: storage OpenRig owns, outside the person's project and their own
@@ -54,7 +55,7 @@ export function seatSkillPaths(key: SeatSkillKey, openrigHome: string = getOpenR
     pluginDir,
     pluginManifestPath: nodePath.join(pluginDir, ".claude-plugin", "plugin.json"),
     // Claude reads skills through the generated plugin; a Codex seat's trees sit beside its catalog (no plugin).
-    skillsRoot: key.runtime === "codex" ? nodePath.join(root, "skills") : nodePath.join(pluginDir, "skills"),
+    skillsRoot: (key.runtime === "codex" || key.runtime === "omp-tui") ? nodePath.join(root, "skills") : nodePath.join(pluginDir, "skills"),
     manifestPath: nodePath.join(root, "skill-loadout.json"),
     projectionsPath: nodePath.join(root, "skill-projections.json"),
     catalogPath: nodePath.join(root, "catalog.md"),
@@ -69,7 +70,7 @@ export function seatSkillName(skillId: string): string {
 /** Where the skill loadout reconciler keeps this seat's skills, and the name each is recorded with. */
 export function seatSkillLocation(paths: SeatSkillPaths, runtime: string = "claude-code"): SkillLoadoutLocation {
   // A Codex seat reads its skills by path from its catalog, so they keep their own names.
-  return { targetRoot: paths.skillsRoot, manifestPath: paths.manifestPath, qualifiedName: runtime === "codex" ? (id) => id : seatSkillName,
+  return { targetRoot: paths.skillsRoot, manifestPath: paths.manifestPath, qualifiedName: (runtime === "codex" || runtime === "omp-tui") ? (id) => id : seatSkillName,
     // The reconciler stages beside the skills folder and writes its manifest at the seat's root, both on the skills
     // folder's anchored path, so this one check covers every write and removal it makes there.
     refuseMutation: () => anchored(seatsAnchor(paths.root), paths.skillsRoot, "folder") && anchored(seatsAnchor(paths.root), paths.manifestPath, "file")
@@ -305,8 +306,9 @@ export function seatSkillPathsForNode(
   try {
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
-    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex")) return undefined;
+    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui")) return undefined;
     const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime });
+    if (row.runtime === "omp-tui") return paths;
     // A Claude seat uses its storage once its plugin exists; a Codex seat once its catalog does.
     return fs.existsSync(row.runtime === "codex" ? paths.catalogPath : paths.pluginManifestPath) ? paths : undefined;
   } catch {
@@ -328,8 +330,12 @@ export function refusedSeatSkillsRootForNode(
   try {
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
-    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex")) return undefined;
+    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui")) return undefined;
     const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime });
+    if (row.runtime === "omp-tui") {
+      const reason = seatSkillLocation(paths, "omp-tui").refuseMutation?.();
+      return reason ? { skillsRoot: paths.skillsRoot, reason } : undefined;
+    }
     const marker = row.runtime === "codex" ? paths.catalogPath : paths.pluginManifestPath;
     if (fs.existsSync(marker)) return undefined; // the storage is found the ordinary way
     // The same paths the writers refuse: the Claude manifest; the Codex catalog and its projection record.
@@ -370,13 +376,15 @@ export function seatSkillDiffers(source: string, target: string): boolean {
   }
 }
 
-/** Every Claude seat's skill folder under this OpenRig home, for the skills audit. They are seat output, never a source. */
-export function listSeatSkillRoots(openrigHome: string = getOpenRigHome()): string[] {
+/** Every Claude (or Codex) seat's skill folder under this OpenRig home, for the skills audit. They are seat output, never
+ *  a source. */
+export function listSeatSkillRoots(openrigHome: string = getOpenRigHome(), runtime: "claude-code" | "codex" = "claude-code"): string[] {
   const seats = nodePath.join(nodePath.resolve(openrigHome), "state", "seats");
   const dirs = (dir: string): string[] => {
     try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort(); } catch { return []; }
   };
-  return dirs(seats).flatMap((rig) => dirs(nodePath.join(seats, rig)).map((seat) => nodePath.join(seats, rig, seat, "claude-code", "plugin", "skills")))
+  const skills = runtime === "codex" ? ["codex", "skills"] : ["claude-code", "plugin", "skills"];
+  return dirs(seats).flatMap((rig) => dirs(nodePath.join(seats, rig)).map((seat) => nodePath.join(seats, rig, seat, ...skills)))
     .filter((root) => fs.existsSync(root));
 }
 
@@ -580,6 +588,24 @@ export function retireSeatCoreSkillCopiesForNode(
   }
 }
 
+/** The incumbent and staged successor share this storage. Report pending cleanup without changing either process's skills. */
+export function deferredCoreSkillCopyNoteForNode(
+  db: Parameters<typeof seatSkillPathsForNode>[0], nodeId: string, coreDir: string,
+): string | undefined {
+  const paths = seatSkillPathsForNode(db, nodeId);
+  if (!paths || paths.skillsRoot !== nodePath.join(paths.pluginDir, "skills")) return undefined;
+  try {
+    const copies = findDirectPluginCopies({ runtime: "claude-code", location: seatSkillLocation(paths), pluginRoot: coreDir,
+      otherRecord: projectionRecordOf(paths) });
+    if (copies.some(copy => copy.disposition === "retire")) {
+      return "Seat skills: OpenRig kept its openrig-core skill copies during the staged fork. A launch that stops the previous process before starting Claude can remove the duplicates.";
+    }
+  } catch (error) {
+    return `Seat skills: OpenRig left openrig-core's copies in place during the staged fork because it could not inspect them: ${(error as Error).message}`;
+  }
+  return undefined;
+}
+
 /** Best-effort policy bookkeeping for a no-op skill; never make an unchanged copy fail launch. */
 export function recordUnchangedSeatSkillFollowing(skillsRoot: string, id: string, source: string | undefined): void {
   try {
@@ -611,6 +637,165 @@ export interface SeatSkillSelection {
   selected: ReadonlySet<string>;
   /** The selected skills whose resource says `on_restore: follow_source`, with their source folders. */
   following: ReadonlyArray<{ id: string; source: string }>;
+  /** OpenRig's own packaged plugin skills in the seat's loadout today (`packagedSeatSkills`): they follow the packaged
+   *  source by default, under the loadout's own record. */
+  packaged?: ReadonlyArray<PackagedSeatSkill>;
+  /** What resolving today's selection said about its skills (a packaged skill it had to leave out, for one). */
+  warnings?: ReadonlyArray<string>;
+}
+
+/** One of OpenRig's own packaged skills in a seat's loadout today. */
+export interface PackagedSeatSkill { id: string; sourceDir: string; sourceRoot: string; revision: string }
+
+/** The loadout's skills that are OpenRig's own packaged copies: those of the vendored openrig-core plugin, unless the
+ *  seat's profile selects that skill itself (its own resource then keeps its own restore policy). */
+export function packagedSeatSkills(entries: ReadonlyArray<Pick<CatalogSkill, "id" | "sourceDir" | "sourceRoot" | "revision" | "pluginId">>,
+  ownIds: ReadonlySet<string>, pluginsDir?: string): PackagedSeatSkill[] {
+  return entries
+    .filter((entry) => entry.pluginId !== undefined && !ownIds.has(entry.id) && selectedCorePluginDir([entry.sourceRoot], pluginsDir) !== undefined)
+    .map((entry) => ({ id: entry.id, sourceDir: entry.sourceDir, sourceRoot: entry.sourceRoot, revision: entry.revision }));
+}
+
+const realOrResolved = (path: string): string => { try { return fs.realpathSync(path); } catch { return nodePath.resolve(path); } };
+
+/** The common umasks an install runs under. npm applies the installing shell's umask to every file of a package, so the
+ *  same packaged file is 0600 (0700 for a script) under 077 and 0644 (0755) under 022. */
+const INSTALL_UMASKS = [0o022, 0o002, 0o027, 0o007, 0o077, 0o000];
+
+/**
+ * The modes to try for the recorded files `rig down` removed, whose own modes are gone: today's packaged modes first,
+ * then those modes as each common install umask would have left them (one umask for the whole install). A removed file's
+ * mode only completes the recorded digest; a match proves the present files are as OpenRig wrote them, bytes and modes,
+ * so a seat's own mode change on a present file is still found. Without this, an upgrade installed under another umask
+ * than the one before reads as a mode OpenRig didn't write, and the old copy is kept.
+ */
+function removedModeCandidates(removed: readonly string[], packagedMode: ReadonlyMap<string, number>): Array<Record<string, number>> {
+  const today = Object.fromEntries(removed.map((rel) => [rel, packagedMode.get(rel)!]));
+  if (removed.length === 0) return [today];
+  // The package's own mode, before any umask: the owner's read and execute bits given to group and others (0700 -> 0755).
+  const unmasked = (mode: number) => mode | ((mode & 0o500) >> 3) | ((mode & 0o500) >> 6);
+  return [today, ...INSTALL_UMASKS.map((mask) => Object.fromEntries(removed.map((rel) => [rel, unmasked(packagedMode.get(rel)!) & ~mask & 0o777])))];
+}
+
+/**
+ * For a restore, before the saved skills are put back: bring OpenRig's own packaged skills in the seat's loadout up to
+ * the packaged source as it is now, so an upgrade's changed copy comes back with today's bytes instead of being named
+ * missing. Only a copy the loadout recorded from that same packaged source, that no projection record also names, and
+ * that is still as OpenRig wrote it (or was removed by `rig down` for being so) is replaced. Every state saved on the way
+ * is one rehydration and the reconciler already read: the old files go first under the old record (as `rig down` leaves
+ * them), then the new tree is recorded, then written, so an interrupted write leaves recorded files the rehydration that
+ * follows tries to put back. Anything else is kept and named; a source that can't be read leaves the saved copy to the usual
+ * rehydration. Returns the warnings to report, one per skill not followed.
+ */
+function followPackagedSeatSkills(paths: SeatSkillPaths, packaged: ReadonlyArray<PackagedSeatSkill>): string[] {
+  const warnings: string[] = [];
+  if (packaged.length === 0) return warnings;
+  let manifest: Record<string, unknown> & { skills: Array<Record<string, unknown>> };
+  try {
+    manifest = JSON.parse(fs.readFileSync(paths.manifestPath, "utf8"));
+    if (!manifest || !Array.isArray(manifest.skills)) return warnings;
+  } catch { return warnings; } // no loadout record: no copy of OpenRig's here to follow
+  const otherRecord = projectionRecordOf(paths);
+  const refreshed: string[] = [];
+  for (const { id, sourceDir, sourceRoot, revision } of packaged) {
+    const dir = nodePath.resolve(paths.skillsRoot, id);
+    const skill = manifest.skills.find((candidate) => typeof candidate?.target === "string" && nodePath.resolve(candidate.target) === dir);
+    const recorded = skill?.files && typeof skill.files === "object" ? skill.files as Record<string, string> : undefined;
+    if (!skill || !recorded) continue; // the loadout doesn't record this copy: it isn't OpenRig's to replace
+    const kept = (why: string) => warnings.push(`Restore: kept ${dir} as it is: ${why}`);
+    if (typeof skill.sourceRoot !== "string" || realOrResolved(skill.sourceRoot) !== realOrResolved(sourceRoot)) {
+      kept(`it was recorded from ${String(skill.sourceRoot)}, not OpenRig's packaged source`);
+      continue;
+    }
+    const alsoRecorded = otherRecord(id, dir);
+    if (alsoRecorded) { kept(alsoRecorded); continue; }
+    // Today's packaged tree, every byte and mode read before anything changes, and checked against its inspection.
+    let tree: { digest: string; files: Array<{ rel: string; bytes: Buffer; mode: number }> };
+    try {
+      const inspected = inspectSkillDirectory(sourceDir);
+      if (typeof inspected.files["SKILL.md"] !== "string") throw new Error("no SKILL.md");
+      const files = Object.keys(inspected.files).map((rel) => {
+        const file = nodePath.join(sourceDir, rel);
+        const bytes = fs.readFileSync(file);
+        if (sha256(bytes) !== inspected.files[rel]) throw new Error(`${file} changed while it was read`);
+        return { rel, bytes, mode: fs.statSync(file).mode & 0o777 };
+      });
+      tree = { digest: inspected.digest, files };
+    } catch (error) {
+      warnings.push(`Restore: ${id} follows OpenRig's packaged source, but ${sourceDir} can't be read as a skill (${(error as Error).message}); its saved copy is kept`);
+      continue;
+    }
+    // The copy here must be OpenRig's: every present file recorded, at its recorded bytes, and the saved digest (bytes
+    // and modes, the reconciler's rule) rebuilt from the present files' modes and, for what `rig down` removed, today's
+    // packaged modes, or those modes as another install umask left them (removedModeCandidates): rig down removes a file
+    // only while its source still has its bytes, and an upgrade installed under another umask changes its packaged mode.
+    let why: string | undefined;
+    if (!insideSeatStorageFolder(paths.root, dir)) why = "it is not inside this seat's storage (a link on the way)";
+    else {
+      try {
+        const present = filesBelow(dir);
+        for (const rel of present) {
+          const file = nodePath.join(dir, rel);
+          if (typeof recorded[rel] !== "string") { why = `${file} is not a file OpenRig wrote`; break; }
+          if (!insideSeatStorage(paths.root, file)) { why = `${file} is not inside this seat's storage (a link on the way)`; break; }
+          if (sha256(fs.readFileSync(file)) !== recorded[rel]) { why = `${file} was edited`; break; }
+        }
+        if (!why && present.length > 0) {
+          const packagedMode = new Map(tree.files.map((file) => [file.rel, file.mode]));
+          const presentModes: Record<string, number> = {};
+          const removed: string[] = [];
+          for (const rel of Object.keys(recorded)) {
+            if (present.includes(rel)) presentModes[rel] = fs.lstatSync(nodePath.join(dir, rel)).mode & 0o777;
+            else if (packagedMode.has(rel)) removed.push(rel);
+            else { why = `${nodePath.join(dir, rel)} is gone, so OpenRig can't tell this copy is as it wrote it`; break; }
+          }
+          if (!why && !removedModeCandidates(removed, packagedMode)
+            .some((removedModes) => skillTreeDigest(recorded, { ...presentModes, ...removedModes }) === skill.digest)) {
+            why = `${dir} has file modes OpenRig didn't write`;
+          }
+        }
+      } catch { why = `${dir} can't be read`; }
+    }
+    if (why) { kept(why); continue; }
+    if (tree.digest === skill.digest) continue; // the saved copy is today's; the usual rehydration puts back what rig down removed
+    // 1. The old files go, under the old record: what `rig down` leaves, which rehydration reads as recorded and absent.
+    let removed = 0;
+    try {
+      for (const rel of Object.keys(recorded)) {
+        const file = nodePath.join(dir, rel);
+        if (!lexists(file)) continue;
+        if (!removeInsideSeatStorage(paths.root, file)) throw new Error(`${file} is not inside this seat's storage`);
+        removed++;
+      }
+      removeEmptyFolders(paths.root, dir);
+    } catch (error) {
+      warnings.push(`Restore: ${id} stopped before OpenRig's packaged copy was recorded (${(error as Error).message}): ${removed} saved file(s) removed; its saved record stands`);
+      continue;
+    }
+    // 2. The new tree is recorded, and saved, before any of it is written.
+    const before = { files: skill.files, digest: skill.digest, sourceDir: skill.sourceDir, sourceRoot: skill.sourceRoot, revision: skill.revision };
+    Object.assign(skill, { files: Object.fromEntries(tree.files.map(({ rel, bytes }) => [rel, sha256(bytes)])), digest: tree.digest, sourceDir, sourceRoot, revision });
+    try {
+      writeInsideSeatStorage(paths.root, paths.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    } catch (error) {
+      Object.assign(skill, before);
+      warnings.push(`Restore: ${id}: OpenRig's packaged copy couldn't be recorded in ${paths.manifestPath} (${(error as Error).message}): ${removed} saved file(s) removed and nothing new written; its saved record stands`);
+      continue;
+    }
+    // 3. The files are written. One that isn't stays recorded and absent, for the rehydration that follows to try.
+    let written = 0;
+    try {
+      for (const { rel, bytes, mode } of tree.files) {
+        writeInsideSeatStorage(paths.root, nodePath.join(dir, rel), bytes, mode);
+        written++;
+      }
+      refreshed.push(id);
+    } catch (error) {
+      warnings.push(`Restore: ${id} stopped part way to OpenRig's packaged source (${(error as Error).message}): ${written} of ${tree.files.length} files written; the new copy is recorded, and rehydration tries the rest from the packaged source and reports any it can't restore`);
+    }
+  }
+  if (refreshed.length > 0) warnings.unshift(`Restore: brought OpenRig's packaged skills up to the current packaged source: ${refreshed.join(", ")}`);
+  return warnings;
 }
 
 export interface SeatSkillFollow {
@@ -681,6 +866,9 @@ function adoptFollowingLoadoutFiles(paths: SeatSkillPaths, ids: string[], record
  */
 export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelection): SeatSkillFollow {
   const out: SeatSkillFollow = { refreshed: [], added: [], removed: [], warnings: [] };
+  out.warnings.push(...(today.warnings ?? []).map((warning) => `Restore: ${warning}`));
+  try { out.warnings.push(...followPackagedSeatSkills(paths, today.packaged ?? [])); }
+  catch (error) { out.warnings.push(`Restore: following OpenRig's packaged skills stopped: ${(error as Error).message}`); }
   let record = readProjections(paths.projectionsPath);
   if (today.following.length === 0 && Object.keys(record.following ?? {}).length === 0) return out; // nothing follows
   record = adoptFollowingLoadoutFiles(paths, [...Object.keys(record.following ?? {}), ...today.following.map(({ id }) => id)], record);
@@ -934,6 +1122,8 @@ export interface SeatSkillCatalog {
    *  (`edited`), or the catalog's path isn't inside the seat's storage (`linked`, a link on the way). */
   kept?: boolean;
   reason?: "edited" | "linked";
+  /** Each SKILL.md this scan couldn't index, with the parser's reason; none of them is in the catalog it built. */
+  rejected: SkillRejection[];
 }
 
 /** The launch or restore warning for a catalog that wasn't written, naming why. */
@@ -943,32 +1133,69 @@ export function seatCatalogKeptNote(catalog: SeatSkillCatalog): string {
     : `seat_catalog_kept: ${catalog.path} differs from what OpenRig last wrote; kept as it is`;
 }
 
+/** A launch, restore or switch warning for each skill file the catalog's scan couldn't index. It's OpenRig's view: the file
+ *  is unchanged, and a kept catalog wasn't rewritten, so only the scan of today's files is reported. */
+export function seatSkillRejectionNotes(catalog: SeatSkillCatalog): string[] {
+  return catalog.rejected.map((rejection) => `seat_skill_not_indexed: ${rejection.path}: ${rejection.reason}. ${catalog.kept
+    ? "The current scan couldn't index it; the catalog was kept as it is, not rewritten"
+    : "OpenRig's catalog for this seat leaves it out"}; the file is unchanged.`);
+}
+
+/** How the scan's rejection for the skills folder itself begins; the catalog gives the reason after it. */
+const SKILLS_FOLDER_READ_ERROR = "skills folder read error: ";
+
+/**
+ * One seat's skills folder as it reads now: each skill OpenRig indexed, and each SKILL.md it couldn't, with the parser's
+ * own reason, in `rig skill audit`'s `{ path, reason }` shape. OpenRig's generated router isn't one of the seat's skills,
+ * and a folder without a SKILL.md isn't a skill. The files are only read.
+ */
+export function scanSeatSkills(paths: SeatSkillPaths): { skills: Array<{ id: string; description: string; file: string }>; rejected: SkillRejection[] } {
+  const skills: Array<{ id: string; description: string; file: string }> = [];
+  const rejected: SkillRejection[] = [];
+  // Anything else under the router's reserved name (a team skill named so, or an edited router) is listed like any skill.
+  const routerGenerated = resolveSeatSkillRouter(paths).written;
+  let ids: string[] = [];
+  try {
+    ids = fs.readdirSync(paths.skillsRoot, { withFileTypes: true }).filter((e) => e.isDirectory() && !(e.name === SEAT_SKILL_ROUTER_ID && routerGenerated)).map((e) => e.name).sort();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") rejected.push({ path: paths.skillsRoot, reason: `${SKILLS_FOLDER_READ_ERROR}${(err as Error).message}` });
+  }
+  for (const id of ids) {
+    const file = nodePath.join(paths.skillsRoot, id, "SKILL.md");
+    let content: string;
+    try { content = fs.readFileSync(file, "utf8"); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") rejected.push({ path: file, reason: `SKILL.md read error: ${(err as Error).message}` });
+      continue;
+    }
+    const parsed = parseSkillFrontmatter(content);
+    if (!parsed.ok) {
+      // The parser's first line keeps its location ("at line 2, column 14"); the excerpt after it would break a warning line.
+      rejected.push({ path: file, reason: parsed.reason.split("\n")[0]!.trimEnd() });
+      continue;
+    }
+    skills.push({ id: String(parsed.frontmatter.name), description: String(parsed.frontmatter.description).replace(/\s+/g, " ").trim(), file });
+  }
+  return { skills, rejected };
+}
+
 /**
  * OPR.0.7.0.13 (Codex C2): write the seat's skill catalog from what is in its own storage: each skill's original
  * description (its trigger) and the exact SKILL.md to read, never the skill bodies. It is delivered to the seat through
  * its per-seat startup text, so it says plainly that it replaces any earlier list (a fork child carries its parent's).
  */
 export function writeSeatSkillCatalog(paths: SeatSkillPaths): SeatSkillCatalog {
-  const lines: string[] = [];
-  let ids: string[] = [];
-  // The generated router isn't one of the seat's skills; anything else under its reserved name (a team skill named so,
-  // or an edited router) is listed like any skill, never hidden.
-  const routerGenerated = resolveSeatSkillRouter(paths).written;
-  try { ids = fs.readdirSync(paths.skillsRoot, { withFileTypes: true }).filter((e) => e.isDirectory() && !(e.name === SEAT_SKILL_ROUTER_ID && routerGenerated)).map((e) => e.name).sort(); } catch {}
-  for (const id of ids) {
-    const file = nodePath.join(paths.skillsRoot, id, "SKILL.md");
-    let parsed: ReturnType<typeof parseSkillFrontmatter> | undefined;
-    try { parsed = parseSkillFrontmatter(fs.readFileSync(file, "utf8")); } catch { continue; }
-    if (!parsed.ok) continue;
-    const description = String(parsed.frontmatter.description).replace(/\s+/g, " ").trim();
-    lines.push(`- **${parsed.frontmatter.name}**: ${description}`, `  Read before you use it: \`${file}\``);
-  }
+  const { skills, rejected } = scanSeatSkills(paths);
+  const lines = skills.flatMap((skill) => [`- **${skill.id}**: ${skill.description}`, `  Read before you use it: \`${skill.file}\``]);
+  // A folder OpenRig couldn't list is unknown, not empty, so the agent isn't told the seat has no skills.
+  const folderError = rejected.find((rejection) => rejection.path === paths.skillsRoot)?.reason.slice(SKILLS_FOLDER_READ_ERROR.length);
   const text = [
     "OpenRig: this seat's skills. This list replaces any earlier OpenRig skill list in this conversation.",
     "",
     lines.length > 0
       ? "Each skill says when to use it. When that moment comes, read its current SKILL.md, then follow it; earlier copies read in this conversation may be out of date."
-      : "No OpenRig skills are kept for this seat.",
+      : folderError !== undefined
+        ? `OpenRig couldn't read this seat's skills folder (${folderError}), so this list can't say which skills the seat has.`
+        : "No OpenRig skills are kept for this seat.",
     "",
     ...lines,
     "",
@@ -978,18 +1205,18 @@ export function writeSeatSkillCatalog(paths: SeatSkillPaths): SeatSkillCatalog {
   // A linked catalog or record path anywhere from the anchor down: neither is read or written through it, and the reason
   // is named. (The skills folder listed above is read where it is, link or not; this guards the two files written here.)
   if (!insideSeatStorage(paths.root, paths.catalogPath) || !insideSeatStorage(paths.root, paths.projectionsPath)) {
-    return { path: paths.catalogPath, digest, count, kept: true, reason: "linked" };
+    return { path: paths.catalogPath, digest, count, kept: true, reason: "linked", rejected };
   }
   const record = readProjections(paths.projectionsPath);
   if (lexists(paths.catalogPath)) {
     let current: Buffer | undefined;
     try { if (insideSeatStorage(paths.root, paths.catalogPath)) current = fs.readFileSync(paths.catalogPath); } catch {}
     const ours = current !== undefined && (sha256(current) === digest || record.generated?.[paths.catalogPath] === sha256(current));
-    if (!ours) return { path: paths.catalogPath, digest: current ? sha256(current) : digest, count, kept: true, reason: "edited" };
+    if (!ours) return { path: paths.catalogPath, digest: current ? sha256(current) : digest, count, kept: true, reason: "edited", rejected };
   }
   writeInsideSeatStorage(paths.root, paths.catalogPath, text);
   writeProjections(paths.root, { ...record, generated: { ...record.generated, [paths.catalogPath]: digest } });
-  return { path: paths.catalogPath, digest, count };
+  return { path: paths.catalogPath, digest, count, rejected };
 }
 
 /** The startup file, and the managed block id, that carry the bootstrap line into a seat's guidance file. */

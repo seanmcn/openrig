@@ -4,12 +4,11 @@
 // an address that isn't an agent seat keeps a finding per row, and claimed rows behave as before.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)", () => {
   let db: Database.Database;
@@ -17,8 +16,7 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
   let queue: QueueRepository;
   let seq: number;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     seq = 0;
@@ -58,7 +56,7 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
     const filed = findingsTo("root@front");
     expect(filed).toHaveLength(1);
     const notice = filed[0]!;
-    expect(notice).toMatchObject({ state: "pending", summary: "Stuck sweep: unclaimed-backlog on root@front (3 rows)" });
+    expect(notice).toMatchObject({ state: "pending", summary: "Checked on root@front's work: 3 items nobody has picked up" });
     expect(notice.tags).toContain("stuck-sweep:unclaimed-backlog:root@front");
     // What the seat reads: each row, how to list them, and how to send these findings to a seat that watches it.
     for (const row of rows) expect(notice.body).toContain(row.qitemId);
@@ -73,7 +71,7 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
     await sweep();
     const after = findingsTo("root@front");
     expect(after).toHaveLength(1);
-    expect(after[0]).toMatchObject({ qitemId: notice.qitemId, state: "pending", summary: "Stuck sweep: unclaimed-backlog on root@front (4 rows)" });
+    expect(after[0]).toMatchObject({ qitemId: notice.qitemId, state: "pending", summary: "Checked on root@front's work: 4 items nobody has picked up" });
     expect(after[0]!.body).toContain(fourth.qitemId);
   });
 
@@ -84,7 +82,7 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
     queue.claim({ qitemId: claimed.qitemId, destinationSession: "root@front" });
     await sweep();
     const [notice] = findingsTo("root@front");
-    expect(notice).toMatchObject({ state: "pending", summary: "Stuck sweep: unclaimed-backlog on root@front (1 row)" });
+    expect(notice).toMatchObject({ state: "pending", summary: "Checked on root@front's work: 1 item nobody has picked up" });
     expect(notice!.body).toContain(waiting.qitemId);
     expect(notice!.body).not.toContain(claimed.qitemId);
     queue.claim({ qitemId: waiting.qitemId, destinationSession: "root@front" });
@@ -106,9 +104,32 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
     await sweep();
     const reopened = findingsTo("root@front").filter(isOpen);
     expect(reopened).toHaveLength(1);
-    expect(reopened[0]!.summary).toBe("Stuck sweep: unclaimed-backlog on root@front (2 rows)");
+    expect(reopened[0]!.summary).toBe("Checked on root@front's work: 2 items nobody has picked up");
     expect(reopened[0]!.body).toContain(old.qitemId);
     expect(reopened[0]!.body).toContain(newer.qitemId);
+  });
+
+  it("files no finding for a queue-only seat's cold watchdog reminder: held and readable at the seat, not stuck (#3076)", async () => {
+    const door = seat("front", "door.root", "root@front");
+    seat("ops", "watch.desk", "desk@ops");
+    rigs.addEdge(door.rig.id, door.node.id, "desk@ops", "escalates_to");
+    const reminder = async (tags: string[]) => {
+      const row = await queue.create({ qitemId: `qitem-watchdog-${tags.length}`, sourceSession: "watchdog@system", destinationSession: "root@front",
+        body: "[OpenRig watchdog scheduler · policy: periodic-reminder · job: j]\nCheck the deploy", summary: "Watchdog (periodic-reminder): Check the deploy",
+        tags, nudge: false, wakeTrigger: "openrig" });
+      const at = new Date(Date.now() - 90 * 60_000).toISOString();
+      db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(at, row.qitemId);
+      db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(at, row.qitemId);
+      return row;
+    };
+    const cold = await reminder(["watchdog", "queue-only", "watchdog-job:j", "policy:periodic-reminder"]);
+    // The same row without the queue-only mark is an ordinary obligation, and still gets its finding.
+    const ordinary = await reminder(["watchdog"]);
+    await sweep();
+    const tags = findingsTo("desk@ops").flatMap((f) => f.tags ?? []);
+    expect(tags).not.toContain(`stuck-sweep:unclaimed-obligation:${cold.qitemId}`);
+    expect(tags).toContain(`stuck-sweep:unclaimed-obligation:${ordinary.qitemId}`);
+    expect(queue.getById(cold.qitemId)).toMatchObject({ state: "pending", claimedAt: null });
   });
 
   it("keeps the notice open while the wake ladder is still waking its row", async () => {
@@ -235,7 +256,7 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
     queue.update({ qitemId: laddered.qitemId, actorSession: "wake-ladder@system", transitionNote: "wake-attempt: 1 of 3" });
     await sweep();
     const after = queue.getById(notice!.qitemId)!;
-    expect(after).toMatchObject({ state: "pending", summary: "Stuck sweep: unclaimed-backlog on root@front (2 rows)" });
+    expect(after).toMatchObject({ state: "pending", summary: "Checked on root@front's work: 2 items nobody has picked up" });
     expect(after.body).toContain(laddered.qitemId);
     expect(after.body).toContain(other.qitemId);
   });
@@ -318,7 +339,7 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
     for (const r of rows) if (r.qitemId !== counted.qitemId) queue.claim({ qitemId: r.qitemId, destinationSession: "root@front" });
     await sweep(120);
     const after = queue.getById(notice!.qitemId)!;
-    expect(after).toMatchObject({ state: "pending", summary: "Stuck sweep: unclaimed-backlog on root@front (1 row)" });
+    expect(after).toMatchObject({ state: "pending", summary: "Checked on root@front's work: 1 item nobody has picked up" });
     expect(after.body).toContain(`- ${counted.qitemId}`);
   });
 });

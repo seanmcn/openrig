@@ -269,6 +269,27 @@ describe("transcript routes", () => {
     expect(body.error).toContain("pattern");
   });
 
+  it("GET /grep leaves a long pattern to the caller, since the deadline bounds the scan", async () => {
+    const { store } = seedRigWithTranscript("hello world\ndecision made\nfoo bar\n");
+    const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
+
+    const res = await app.request("/api/transcripts/dev-impl@my-rig/grep?pattern=" + encodeURIComponent(`${"a".repeat(300)}|decision`));
+    expect(res.status).toBe(200);
+    expect((await res.json()).matches).toEqual(["decision made"]);
+  });
+
+  it("GET /grep ends a pattern that would block the daemon instead of holding the request", async () => {
+    const { store } = seedRigWithTranscript("aaaaaaaaaaaaaaaaaaaaaaaaaaaaa!\ndecision made\n");
+    const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
+
+    // `(a+)+$` against that line is catastrophic backtracking: with plain `node`, the match does not
+    // return in a minute. The scan runs on its own thread with a deadline, so the request answers with
+    // an honest 504 after that deadline rather than stopping every other request and every sweep.
+    const nested = await app.request("/api/transcripts/dev-impl@my-rig/grep?pattern=" + encodeURIComponent("(a+)+$"));
+    expect(nested.status).toBe(504);
+    expect((await nested.json()).error).toContain("ended");
+  }, 30_000);
+
   it("GET /tail with ambiguous session name across rigs returns 409", async () => {
     // Create two rigs with same name and same session name
     const rig1 = rigRepo.createRig("my-rig");
@@ -348,7 +369,7 @@ describe("transcript routes", () => {
   });
 
   it("GET /full applies route-level redaction: synthetic credential patterns absent from wire payload", async () => {
-    // Synthetic credentials covering 4 of the 5 v0 patterns (sk-*, gh*_*,
+    // Synthetic credentials in four of the explicit shapes (sk-*, gh*_*,
     // github_pat_*, Bearer *). NOT real credentials. Per Quality Lesson v9.
     const fixture = [
       "INFO startup",
@@ -374,6 +395,40 @@ describe("transcript routes", () => {
     // Surrounding context preserved (redaction is non-destructive at line level).
     expect(body.content).toContain("INFO startup");
     expect(body.content).toContain("trailing line");
+  });
+
+  it("GET /tail applies route-level redaction like /full", async () => {
+    const fixture = [
+      "INFO startup",
+      "user pasted token sk-FakeAbCdEfGhIjKlMnOpQr in chat",
+      "trailing line",
+    ].join("\n");
+    const { store } = seedRigWithTranscript(fixture);
+    const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
+
+    const res = await app.request("/api/transcripts/dev-impl@my-rig/tail?lines=10");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.content).not.toContain("sk-FakeAbCdEfGhIjKlMnOpQr");
+    expect(body.content).toContain("[REDACTED]");
+    expect(body.content).toContain("INFO startup");
+    expect(body.content).toContain("trailing line");
+  });
+
+  it("GET /grep applies route-level redaction like /full", async () => {
+    const fixture = [
+      "INFO startup",
+      "user pasted token sk-FakeAbCdEfGhIjKlMnOpQr in chat",
+      "trailing line",
+    ].join("\n");
+    const { store } = seedRigWithTranscript(fixture);
+    const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
+
+    const res = await app.request("/api/transcripts/dev-impl@my-rig/grep?pattern=token");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.matches.join("\n")).not.toContain("sk-FakeAbCdEfGhIjKlMnOpQr");
+    expect(body.matches.join("\n")).toContain("[REDACTED]");
   });
 
   it("GET /full with transcripts disabled returns 404 with guidance (disabled case)", async () => {

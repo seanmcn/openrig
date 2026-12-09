@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type {
   RegisterWatchdogJobInput,
@@ -82,6 +82,9 @@ export interface ContinuityCutoverAction {
   type: "create-cutover-baton";
   jobId: string;
   occupantGeneration: string;
+  /** A count or floor watch acts once per occupant LAUNCH, and a no-launch adoption changes the generation but not the
+   *  launch: when set, the baton's identity is the launch, so the same launch never creates a second baton. */
+  launchKey?: string;
   sourceSession: string;
   destination: string;
   body: string;
@@ -275,6 +278,9 @@ export function armContinuityPolicy(
       registrar.markTerminal!(job.jobId, "continuity_policy_reconciled");
     }
   };
+  // Shape: everything about a stored job except the file it watches. The watched file is judged by the caller: an operator-stopped job
+  // (`rig watchdog stop`) is kept whatever file it watched, because the engine rebinds the file itself and on the restore and fresh-launch
+  // paths the new occupant's transcript is not written yet (#3579 R1).
   const matches = (
     job: StoredContinuityJob,
     desired: ContinuityWatchdogPlan,
@@ -282,12 +288,13 @@ export function armContinuityPolicy(
   ): boolean =>
     job.specYaml === desired.specYaml &&
     job.requiresJobId === requiresJobId &&
-    job.watchedFilePath === (desired.watchedFilePath ?? null) &&
     job.thresholdBytes === (desired.thresholdBytes ?? null) &&
     job.intervalSeconds === desired.intervalSeconds &&
     job.activeWakeIntervalSeconds === (desired.activeWakeIntervalSeconds ?? null) &&
     job.scanIntervalSeconds === (desired.scanIntervalSeconds ?? null) &&
     job.registeredBySession === desired.registeredBySession;
+  const watchesDesiredFile = (job: StoredContinuityJob, desired: ContinuityWatchdogPlan): boolean =>
+    job.watchedFilePath === (desired.watchedFilePath ?? null);
   const isCurrentShapeCandidate = (job: StoredContinuityJob): boolean =>
     job.state === "active" ||
     (job.state === "stopped" &&
@@ -301,18 +308,25 @@ export function armContinuityPolicy(
 
   if (plan.jobs.length === 1) {
     const exact = existing
-      .filter((job) => isCurrentShapeCandidate(job) && matches(job, plan.jobs[0]!, null))
+      .filter((job) =>
+        isCurrentShapeCandidate(job) && matches(job, plan.jobs[0]!, null) &&
+        (job.state === "stopped" || watchesDesiredFile(job, plan.jobs[0]!))
+      )
       .sort((a, b) => Number(b.state === "stopped") - Number(a.state === "stopped"))[0];
     if (exact) {
       retireUnexpected(new Set([exact.jobId]));
       return [exact];
     }
   } else {
+    // A pair stands when its jobs have the planned shape and either both watch the planned file or at least one is operator-stopped: stopping
+    // one job keeps the whole pair as it is (the stop stays a stop, its companion keeps its dependency), whatever file the new occupant writes.
     const exactPairs = existing
       .filter((job) => isCurrentShapeCandidate(job) && matches(job, plan.jobs[0]!, null))
       .flatMap((prepare) => {
         const cutover = existing.find((job) =>
-          isCurrentShapeCandidate(job) && matches(job, plan.jobs[1]!, prepare.jobId)
+          isCurrentShapeCandidate(job) && matches(job, plan.jobs[1]!, prepare.jobId) &&
+          (prepare.state === "stopped" || job.state === "stopped" ||
+            (watchesDesiredFile(prepare, plan.jobs[0]!) && watchesDesiredFile(job, plan.jobs[1]!)))
         );
         return cutover ? [{ prepare, cutover }] : [];
       })
@@ -342,7 +356,7 @@ export function armContinuityPolicy(
 
 function continuityBatonQitemId(action: ContinuityCutoverAction): string {
   const safe = (value: string) => value.replace(/[^A-Za-z0-9-]/g, "-");
-  return `qitem-continuity-${safe(action.jobId)}-${safe(action.occupantGeneration)}`;
+  return `qitem-continuity-${safe(action.jobId)}-${safe(action.launchKey ?? action.occupantGeneration)}`;
 }
 
 /** Existing QueueRepository.create is the only custody writer; the deterministic id makes retry identity. */
@@ -419,21 +433,30 @@ export function recordManagedWidthReceipt(
   return { jobId: job.jobId, receipt };
 }
 
-export function findClaudeTranscriptByToken(projectsRoot: string, token: string): string | null {
-  if (!token.trim() || !existsSync(projectsRoot)) return null;
+/** A caller that reports absence can require a complete search. Existing callers use a best-effort lookup. */
+export function findClaudeTranscriptByToken(projectsRoot: string, token: string, inspection?: "require-complete"): string | null {
+  if (!token.trim()) return null;
   let directories: string[];
   try {
     directories = readdirSync(projectsRoot, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
-  } catch {
+  } catch (error) {
+    if (inspection) throw error;
     return null;
   }
+  let incomplete: unknown;
   for (const directory of directories) {
     const candidate = join(projectsRoot, directory, `${token}.jsonl`);
-    if (existsSync(candidate)) return candidate;
+    try {
+      statSync(candidate);
+      return candidate;
+    } catch (error) {
+      if (inspection && (error as NodeJS.ErrnoException).code !== "ENOENT") incomplete ??= error;
+    }
   }
+  if (incomplete) throw incomplete;
   return null;
 }
 

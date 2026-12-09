@@ -16,10 +16,8 @@ import type { ProviderUsageAllowance, UsageWindowRow } from "../src/domain/provi
 import { ClaudeUsageWindows, latestClaudeWindowSamples, type ClaudeWindowSample } from "../src/domain/provider/claude-usage-windows.js";
 import type { ClaudeAuthAnswer } from "../src/domain/provider/claude-auth-status-reader.js";
 import type { UsageReadOutcome } from "../src/domain/provider/usage-windows.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { ACCOUNT_ANSWER, makeFakeCodex, rateLimitsAnswer } from "./helpers/fake-codex-usage.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const ASOF = "2026-10-13T15:00:00.000Z";
 
@@ -78,10 +76,10 @@ describe("configuredSeatAccounts — each state", () => {
     expect(row!.registryNotes).toEqual(["the registry row's runtime column says claude-code, not codex"]);
   });
 
-  it("default login: a Codex seat with no row, and every Claude seat, name the daemon's home", () => {
+  it("default login: a Codex seat with no row, and a Claude seat with no token reference, name the daemon's home", () => {
     const rows = configuredSeatAccounts(input({ seats: [seat("dev-qa@r", "codex"), seat("dev-build@r", "claude-code")] }));
-    expect(rows[0]!.configured).toEqual({ source: "default_login", home: "/h/.codex", homeNote: "the login active in the daemon's CODEX_HOME when this seat launched" });
-    expect(rows[1]!.configured).toEqual({ source: "default_login", home: "/h/.claude", homeNote: "the login in the daemon's Claude config dir, shared by every Claude seat on this daemon" });
+    expect(rows[0]!.configured).toEqual({ source: "default_login", home: "/h/.codex", homeNote: "the login active in the daemon's CODEX_HOME when this seat next launches" });
+    expect(rows[1]!.configured).toEqual({ source: "default_login", home: "/h/.claude", homeNote: "the login in the daemon's Claude config dir, shared by every Claude seat here without its own token or config dir" });
     for (const row of rows) expect(row.allowance).toEqual({ linked: false, reason: expect.stringContaining("active when it launched") });
   });
 
@@ -215,7 +213,7 @@ describe("configuredSeatAccounts — a seat's own home", () => {
       auth: { profiles: ["work-a"], seats: [reg("dev-qa@r", "codex", "work-a")] },
     }));
     expect(row!.configured).toEqual({ source: "default_login", home: "/homes/qa", homeFrom: "member",
-      homeNote: "the login active in this seat's own CODEX_HOME (from its member env) when it launched" });
+      homeNote: "the login active in this seat's own CODEX_HOME (from its member env) when it next launches" });
     expect(row!.registryNotes).toEqual(["the registry in the daemon's CODEX_HOME names profile work-a (recorded 2026-10-12T10:00:00Z); not applied: this seat launches with its own CODEX_HOME"]);
     expect(row!.allowance.linked).toBe(false);
   });
@@ -252,6 +250,26 @@ describe("configuredSeatAccounts — a seat's own home", () => {
       expect(row.configured).not.toHaveProperty("homeFrom");
       expect(row).not.toHaveProperty("ignoredHome");
     }
+  });
+});
+
+describe("configuredSeatAccounts — a Claude seat's own token", () => {
+  const NOTE = "the seat's own credential file, read when it next launches; not proof the running process uses it, and the label is the operator's name for it";
+
+  it("a token reference is what the seat is configured to use, labelled as the operator's, never the default login", () => {
+    const [row] = configuredSeatAccounts(input({ seats: [{ ...seat("dev-build@r", "claude-code"), claudeToken: { label: "team-a" } }] }));
+    expect(row!.configured).toEqual({ source: "claude_token", label: "team-a", note: NOTE });
+    expect(row!.allowance).toEqual({ linked: false, reason: "an operator's token label and an observed account are different kinds of fact; nothing supported links them" });
+  });
+
+  it("an API-key reference says so", () => {
+    const [row] = configuredSeatAccounts(input({ seats: [{ ...seat("dev-build@r", "claude-code"), claudeToken: { label: "ci-key", kind: "api-key" } }] }));
+    expect(row!.configured).toEqual({ source: "claude_token", label: "ci-key", kind: "api-key", note: NOTE });
+  });
+
+  it("the token is configured ahead of the seat's own config dir, which its launch passes alongside it", () => {
+    const [row] = configuredSeatAccounts(input({ seats: [{ ...seat("dev-build@r", "claude-code"), runtimeHome: { home: "/homes/build", source: "account-switch" }, claudeToken: { label: "team-a" } }] }));
+    expect(row!.configured).toMatchObject({ source: "claude_token", label: "team-a" });
   });
 });
 
@@ -316,6 +334,27 @@ describe("seatAccounts through the provider service", () => {
     for (const row of model.usage!) expect(row.seats).toBe("unknown");
   });
 
+  it("bindings on every read: a Claude seat's token reference is its configured account; launched and verified stay unknown", async () => {
+    for (const enabled of [false, true]) {
+      const { svc, db } = setup(enabled);
+      db.prepare("UPDATE nodes SET claude_token_ref = ? WHERE id = 'build'").run(JSON.stringify({ label: "team-a", tokenFile: "/secrets/team-a.token" }));
+      // An unreadable reference is no reference, as the launch reads it: the seat falls back to its default login.
+      db.prepare("UPDATE nodes SET claude_token_ref = ? WHERE id = 'old'").run(JSON.stringify({ label: "../bad", tokenFile: "relative" }));
+      const model = await svc.getReadModel();
+      const byBinding = new Map(model.bindings.map((b) => [b.seatSession, b]));
+      const build = byBinding.get("dev-build@r")!;
+      expect(build).toMatchObject({ accountId: null, runtime: "claude-code", configured: { source: "claude_token", label: "team-a" } });
+      expect(build.launched).toEqual({ state: "unknown", reason: "OpenRig doesn't record which credential a seat's launch applied" });
+      expect(build.verified).toMatchObject({ state: "unknown" });
+      expect(build.anomalies).toEqual([]);
+      expect(byBinding.get("dev-old@r")!.configured).toMatchObject({ source: "default_login" });
+      expect(byBinding.get("dev-qa@r")).toMatchObject({ accountId: "work-a", runtime: "codex", configured: { source: "registry", profileRef: "work-a" } });
+      // The read model names the operator's label, never the token file's path.
+      expect(JSON.stringify(model)).not.toContain("/secrets/team-a.token");
+      if (enabled) expect(model.seatAccounts!.find((r) => r.seatSession === "dev-build@r")!.configured).toEqual(build.configured);
+    }
+  });
+
   it("switch on: reads start no native probe and write nothing under the homes", async () => {
     const { svc, fake, home } = setup(true);
     const before = [tree(fake.codexHome), tree(home)];
@@ -332,8 +371,7 @@ describe("seatAccounts on the production path (samples, registry reads, config d
   const RESET = minutes(180);
 
   function prod(opts: { seats: Array<{ id: string; session: string; runtime: string }>; registry?: { body: string; mode: number }; profiles?: { names: string[]; folderMode: number }; env?: Record<string, string> }) {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     seedSeats(db, opts.seats);
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "seat-accounts-prod-home-"));
     const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "seat-accounts-prod-codex-"));

@@ -9,7 +9,7 @@
 // actually resume" probe is intentionally out of scope (heavy + must not
 // mutate live state); format validation is the safe, side-effect-free floor.
 
-export type ResumeType = "claude_id" | "codex_id" | "pi_session_file" | "omp_session_file";
+export type ResumeType = "claude_id" | "codex_id" | "pi_session_file" | "omp_session_file" | "omp_tui_session_file";
 
 export interface ResumeTokenValidationOk {
   ok: true;
@@ -47,6 +47,7 @@ export function resumeTypeForRuntime(runtime: string | null): ResumeType | null 
   if (runtime === "claude-code") return "claude_id";
   if (runtime === "codex") return "codex_id";
   if (runtime === "pi") return "pi_session_file";
+  if (runtime === "omp-tui") return "omp_tui_session_file";
   if (runtime === "omp") return "omp_session_file";
   return null;
 }
@@ -64,7 +65,7 @@ function validateIdShapedToken(resumeType: ResumeType, token: string): ResumeTok
   return { ok: true, resumeType, token };
 }
 
-export function validateSessionFileFormat(rawToken: unknown, label = "Pi"): { ok: true; token: string } | { ok: false; error: string } {
+export function validateSessionFileFormat(rawToken: unknown, label = "Pi", options: { allowFormatCharacters?: boolean } = {}): { ok: true; token: string } | { ok: false; error: string } {
   if (typeof rawToken !== "string") {
     return { ok: false, error: `${label} session file must be a string.` };
   }
@@ -78,10 +79,13 @@ export function validateSessionFileFormat(rawToken: unknown, label = "Pi"): { ok
   if (token.split("/").includes("..")) {
     return { ok: false, error: `${label} session-file token must not contain a '..' path segment.` };
   }
-  if (!SESSION_FILE_CHARSET_RE.test(token)) {
+  // Observation-only reports retain the original spelling; ordinary launch/resume callers keep their existing floor.
+  const charset = options.allowFormatCharacters ? /^[A-Za-z0-9._/@\p{Cf}-]+$/u : SESSION_FILE_CHARSET_RE;
+  if (!charset.test(token)) {
     return {
       ok: false,
-      error: `${label} session-file token contains disallowed characters (allowed: letters, digits, '.', '_', '/', '@', '-').`,
+      error: options.allowFormatCharacters ? `${label} observation session-file token contains disallowed characters.`
+        : `${label} session-file token contains disallowed characters (allowed: letters, digits, '.', '_', '/', '@', '-').`,
     };
   }
   if (!token.endsWith(SESSION_FILE_SUFFIX)) {
@@ -90,7 +94,7 @@ export function validateSessionFileFormat(rawToken: unknown, label = "Pi"): { ok
   return { ok: true, token };
 }
 
-function validateSessionFileToken(resumeType: "pi_session_file" | "omp_session_file", token: string): ResumeTokenValidationOk | ResumeTokenValidationErr {
+function validateSessionFileToken(resumeType: "pi_session_file" | "omp_session_file" | "omp_tui_session_file", token: string): ResumeTokenValidationOk | ResumeTokenValidationErr {
   const label = resumeType === "pi_session_file" ? "Pi" : "OMP";
   const res = validateSessionFileFormat(token, label);
   if (!res.ok) return res;
@@ -115,7 +119,7 @@ export function validateResumeToken(
   if (token.length === 0) {
     return { ok: false, error: "Resume token is empty." };
   }
-  if (resumeType === "pi_session_file" || resumeType === "omp_session_file") {
+  if (resumeType === "pi_session_file" || resumeType === "omp_session_file" || resumeType === "omp_tui_session_file") {
     return validateSessionFileToken(resumeType, token);
   }
   return validateIdShapedToken(resumeType, token);

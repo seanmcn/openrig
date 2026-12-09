@@ -1,3 +1,5 @@
+import type { AgentActivityStore } from "./agent-activity-store.js";
+import { settleClaudeCompactionAfter } from "./compaction-observations.js";
 import { physicalSessionName } from "./session-registry.js";
 import Database from "better-sqlite3";
 import { join } from "node:path";
@@ -6,6 +8,7 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unli
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
 import { declaredRuntimeHomes } from "./seat-runtime-home.js";
 import type { ContextUsage, ContextUnknownReason } from "./types.js";
+import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import {
   contextUsageDirectory,
@@ -18,6 +21,7 @@ export const FRESHNESS_THRESHOLD_MS = 600_000; // 10 minutes per PM spec
 
 export interface ContextUsageStoreOpts {
   stateDir: string;
+  runnerObservations?: Pick<AgentActivityStore, "getRunnerObservation">;
   codexHomeDir?: string | null;
   /** Explicit CODEX_HOME. codexHomeDir above is the legacy OS-home input. */
   codexHome?: string;
@@ -25,6 +29,9 @@ export interface ContextUsageStoreOpts {
   // reading sampled BEFORE the current occupant booted (a prior generation) is rejected instead of
   // driving the threshold. null = UNKNOWN → the gate is inert (note-2).
   resolveOccupantBootAt?: (nodeId: string) => string | null;
+  /** #3044 C3: the LIVE occupant's generation for a node. A reading that recorded it is that occupant's own, whatever
+   *  its time: a recovered successor sampled before the commit registered it. null = UNKNOWN → the time gate decides. */
+  resolveOccupantGeneration?: (nodeId: string) => string | null;
 }
 
 interface SidecarRaw {
@@ -36,6 +43,9 @@ interface SidecarRaw {
     total_output_tokens?: number;
     current_usage?: unknown;
   };
+  /** The Claude Code version the status line reported; absent on samples from older collectors. */
+  claude_version?: string | null;
+  configured_budget_tokens?: number | null;
   session_id?: string;
   session_name?: string;
   /** Managed seat generation inherited by the status-line collector. Lets consumers distinguish
@@ -45,6 +55,8 @@ interface SidecarRaw {
   /** Claude's statusline `cost.total_cost_usd`: a cumulative client-side estimate for the native session. */
   cost?: { total_cost_usd?: number | null } | null;
   sampled_at?: string;
+  /** Who wrote the sample, when it isn't Claude's status line: OMP's seat extension writes "omp_extension". */
+  source?: string;
 }
 
 interface ContextUsageRow {
@@ -60,8 +72,11 @@ interface ContextUsageRow {
   total_input_tokens: number | null;
   total_output_tokens: number | null;
   current_usage: string | null;
+  configured_budget_tokens: number | null;
+  compaction_used_percentage: number | null;
   transcript_path: string | null;
   sampled_at: string | null;
+  occupant_generation?: string | null;
   updated_at: string;
 }
 
@@ -94,13 +109,17 @@ export class ContextUsageStore {
   private codexHomeDir: string | null;
   private codexHome?: string;
 
+  private readonly runnerObservations?: Pick<AgentActivityStore, "getRunnerObservation">;
   private readonly resolveOccupantBootAt?: (nodeId: string) => string | null;
+  private readonly resolveOccupantGeneration?: (nodeId: string) => string | null;
   constructor(db: Database.Database, opts: ContextUsageStoreOpts) {
     this.db = db;
+    this.runnerObservations = opts.runnerObservations;
     this.stateDir = opts.stateDir;
     this.codexHomeDir = opts.codexHomeDir ?? safeHomeDir();
     this.codexHome = opts.codexHome;
     this.resolveOccupantBootAt = opts.resolveOccupantBootAt;
+    this.resolveOccupantGeneration = opts.resolveOccupantGeneration;
   }
 
   /**
@@ -111,8 +130,11 @@ export class ContextUsageStore {
    * no sampled_at — the gate is inert (note-2: never treat unknown as stale), leaving
    * session_mismatch + freshness as the remaining guards. boot_at is SQLite datetime('now') (UTC,
    * no zone marker), so it is parsed as UTC; a bare Date.parse would read it as local time.
+   * #3044 C3: a reading recorded with the live occupant's generation is its own, so the time doesn't apply.
    */
-  private isPriorGenerationReading(nodeId: string, sampledAt: string | null): boolean {
+  private isPriorGenerationReading(nodeId: string, row: ContextUsageRow): boolean {
+    if (row.occupant_generation && row.occupant_generation === this.resolveOccupantGeneration?.(nodeId)) return false;
+    const sampledAt = row.sampled_at;
     if (!sampledAt) return false;
     const bootAt = this.resolveOccupantBootAt?.(nodeId) ?? null;
     if (!bootAt) return false;
@@ -135,10 +157,18 @@ export class ContextUsageStore {
    * writes its own sidecar. Missing file = no-op; best-effort (a leftover is caught downstream by
    * the freshness gate). NOTE: this is the DISK sidecar (name-keyed); the context_usage DB table is
    * node_id-keyed + already session_mismatch-gated, so it needs no invalidation here.
+   * #3044 C3: a recovery adopts a successor that has already run under the same name, so its own sample may be the
+   * file. `keepGeneration` names that successor's generation: a sidecar the cleanup reads recording it is kept, anything
+   * else is removed. Best effort: the collector replaces the file from another process, so a sample written between
+   * this read and the delete can still be removed, until the successor's next write.
    */
-  invalidateOccupantSidecar(sessionName: string): void {
+  invalidateOccupantSidecar(sessionName: string, keepGeneration?: string): void {
     const filePath = this.getSidecarPath(sessionName);
     try {
+      if (keepGeneration !== undefined) {
+        const sidecar = this.readSidecarAt(filePath);
+        if (sidecar.ok && sidecar.data?.occupant_generation === keepGeneration) return;
+      }
       if (existsSync(filePath)) unlinkSync(filePath);
     } catch {
       /* best-effort — a stale leftover is still gated by isFresh downstream */
@@ -191,9 +221,59 @@ export class ContextUsageStore {
     });
   }
 
+  /** Read a Pi seat's own spend from the usage entries its runner already posts, and normalize it. Pi posts no
+   *  context-window sample, so the window size is unknown here and usedPercentage stays null: the token
+   *  threshold and the burn series work from the cumulative counters, while a percent threshold honestly
+   *  cannot (absent, never invented). Only `origin = 'own'` entries count, and only the seat's CURRENT Pi
+   *  session: a fork's copied entries and an earlier launch are history, not this occupant's context.
+   *  Until an entry reaches this launch's start, report no_data; after a resumed conversation posts,
+   *  its whole session counts, including entries from before the relaunch. */
+  readPiUsageAndNormalize(input: { nodeId: string; seatSession: string; sessionStartedAt: string }): ContextUsage {
+    if (!hasPiUsageEntriesTable(this.db)) return this.unknownUsage("no_data");
+    const row = this.db
+      .prepare(
+        `SELECT pi_session_id AS piSessionId,
+                SUM(input_tokens + cache_read_tokens + cache_write_tokens) AS totalInput,
+                SUM(output_tokens) AS totalOutput,
+                MAX(entry_timestamp) AS sampledAt
+           FROM pi_usage_entries
+          WHERE seat_session = ? AND origin = 'own'
+            AND pi_session_id = (
+              SELECT pi_session_id FROM pi_usage_entries
+               WHERE seat_session = ? AND origin = 'own'
+               ORDER BY entry_timestamp DESC, id DESC LIMIT 1)
+          GROUP BY pi_session_id`,
+      )
+      .get(input.seatSession, input.seatSession) as
+        | { piSessionId: string; totalInput: number | null; totalOutput: number | null; sampledAt: string | null }
+        | undefined;
+    if (!row?.piSessionId || row.sampledAt === null) return this.unknownUsage("no_data");
+    const sampledAtMs = Date.parse(row.sampledAt);
+    const startedAtMs = parseSqliteUtcMs(input.sessionStartedAt);
+    if (!Number.isFinite(sampledAtMs) || !Number.isFinite(startedAtMs) || sampledAtMs < startedAtMs) return this.unknownUsage("no_data");
+    return {
+      availability: "known",
+      reason: null,
+      source: "pi_usage_entries",
+      usedPercentage: null,
+      remainingPercentage: null,
+      contextWindowSize: null,
+      totalInputTokens: row.totalInput ?? 0,
+      totalOutputTokens: row.totalOutput ?? 0,
+      currentUsage: null,
+      transcriptPath: null,
+      sessionId: row.piSessionId,
+      sessionName: input.seatSession,
+      sampledAt: row.sampledAt,
+      fresh: this.isFresh(row.sampledAt),
+      clientCostEstimateUsd: null,
+      occupantGeneration: this.resolveOccupantGeneration?.(input.nodeId) ?? null,
+    };
+  }
+
   /** Resolve an explicitly selected native thread, even before its first token count. */
-  readCodexTranscriptPath(threadId: string): string | null {
-    return this.readCodexThread(threadId)?.rollout_path ?? null;
+  readCodexTranscriptPath(threadId: string, codexHome?: string): string | null {
+    return this.readCodexThread(threadId, codexHome)?.rollout_path ?? null;
   }
 
   /** Normalize raw sidecar data into a ContextUsage record. */
@@ -203,6 +283,12 @@ export class ContextUsageStore {
     }
 
     const cw = raw.context_window;
+    // OMP's extension writes this sidecar from its own accounting; its percentage is not Claude's.
+    const compactionRelative = raw.source !== "omp_extension" && countsAgainstCompactWindow(raw.claude_version);
+    // `usedPercentage` is always of the full model window. Where Claude's own figure is not, derive it from the tokens;
+    // without them only that value is unknown, never the compaction figure under the wrong name. The sample stays
+    // known, so compaction and context states still have Claude's figure.
+    const fullWindow = compactionRelative ? fullWindowPercentage(cw?.total_input_tokens, cw?.context_window_size) : null;
     if (!cw || typeof cw.used_percentage !== "number") {
       // Still unknown, but the conversation the sidecar names is kept: the first sample after a /clear can carry no
       // percentage yet, and a held compaction for the previous conversation must see that it changed (#2682). The
@@ -222,19 +308,23 @@ export class ContextUsageStore {
     return {
       availability: "known",
       reason: null,
-      source: "claude_statusline_json",
-      usedPercentage: cw.used_percentage ?? null,
-      remainingPercentage: cw.remaining_percentage ?? null,
+      // An OMP seat's extension writes this same sidecar from OMP's own context accounting, and says so.
+      source: raw.source === "omp_extension" ? "omp_extension_json" : "claude_statusline_json",
+      usedPercentage: compactionRelative ? fullWindow : cw.used_percentage,
+      remainingPercentage: !compactionRelative ? cw.remaining_percentage ?? null : fullWindow !== null ? 100 - fullWindow : null,
+      compactionUsedPercentage: compactionRelative ? cw.used_percentage : null,
       contextWindowSize: cw.context_window_size ?? null,
       totalInputTokens: cw.total_input_tokens ?? null,
       totalOutputTokens: cw.total_output_tokens ?? null,
       currentUsage: this.normalizeCurrentUsage(cw.current_usage),
+      configuredBudget: configuredBudget(raw.configured_budget_tokens, cw.context_window_size, cw.current_usage),
       transcriptPath: raw.transcript_path ?? null,
       sessionId: raw.session_id ?? null,
       sessionName: raw.session_name ?? null,
       sampledAt,
       fresh,
       clientCostEstimateUsd: typeof raw.cost?.total_cost_usd === "number" && Number.isFinite(raw.cost.total_cost_usd) ? raw.cost.total_cost_usd : null,
+      occupantGeneration: typeof raw.occupant_generation === "string" ? raw.occupant_generation : null,
     };
   }
 
@@ -283,15 +373,15 @@ export class ContextUsageStore {
     };
   }
 
-  /** Persist a context usage record for a node. Upserts. */
+  /** Persist a context usage record for a node. Upserts; a reading identical to the stored row writes nothing (#3895). */
   persist(nodeId: string, usage: ContextUsage): void {
     this.db.prepare(`
       INSERT INTO context_usage (
         node_id, session_id, session_name, availability, reason, source,
         used_percentage, remaining_percentage, context_window_size,
         total_input_tokens, total_output_tokens, current_usage,
-        transcript_path, sampled_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        transcript_path, sampled_at, occupant_generation, configured_budget_tokens, compaction_used_percentage, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(node_id) DO UPDATE SET
         session_id = excluded.session_id,
         session_name = excluded.session_name,
@@ -306,7 +396,28 @@ export class ContextUsageStore {
         current_usage = excluded.current_usage,
         transcript_path = excluded.transcript_path,
         sampled_at = excluded.sampled_at,
+        occupant_generation = excluded.occupant_generation,
+        configured_budget_tokens = excluded.configured_budget_tokens,
+        compaction_used_percentage = excluded.compaction_used_percentage,
         updated_at = datetime('now')
+      -- #3895: a reading identical to the stored one changes no row, so the poll appends nothing to the WAL from the
+      -- event loop. Only updated_at would have moved, and nothing reads it (sampled_at is the reading's own time).
+      WHERE NOT (
+          context_usage.session_id IS excluded.session_id AND
+          context_usage.session_name IS excluded.session_name AND
+          context_usage.availability IS excluded.availability AND
+          context_usage.reason IS excluded.reason AND
+          context_usage.source IS excluded.source AND
+          context_usage.used_percentage IS excluded.used_percentage AND
+          context_usage.remaining_percentage IS excluded.remaining_percentage AND
+          context_usage.context_window_size IS excluded.context_window_size AND
+          context_usage.total_input_tokens IS excluded.total_input_tokens AND
+          context_usage.total_output_tokens IS excluded.total_output_tokens AND
+          context_usage.current_usage IS excluded.current_usage AND
+          context_usage.transcript_path IS excluded.transcript_path AND
+          context_usage.sampled_at IS excluded.sampled_at AND
+          context_usage.occupant_generation IS excluded.occupant_generation AND
+          context_usage.configured_budget_tokens IS excluded.configured_budget_tokens)
     `).run(
       nodeId,
       usage.sessionId,
@@ -322,16 +433,50 @@ export class ContextUsageStore {
       usage.currentUsage,
       usage.transcriptPath,
       usage.sampledAt,
+      usage.occupantGeneration ?? null,
+      usage.configuredBudget?.tokens ?? null,
+      usage.compactionUsedPercentage ?? null,
     );
+    // #4219: the first context reading after an observed compaction settles its `tokens_after`.
+    settleClaudeCompactionAfter(this.db, nodeId, usage);
+  }
+
+  /** Accepted runner events own current facts. The context table cannot revive a prior run or omitted component. */
+  private runnerUsage(nodeId: string, sessionName: string): ContextUsage | null {
+    const seat = this.db.prepare(`SELECT n.runtime,s.session_name,s.created_at FROM nodes n JOIN sessions s ON s.node_id=n.id
+      WHERE n.id=? ORDER BY s.id DESC LIMIT 1`).get(nodeId) as { runtime: string | null; session_name: string; created_at: string } | undefined;
+    // Pi's posted entries own its cumulative spend, not the generic runner context observation or a cached row.
+    if (seat?.runtime === "pi") {
+      if (seat.session_name !== sessionName) return this.unknownUsage("session_mismatch");
+      return this.readPiUsageAndNormalize({ nodeId, seatSession: sessionName, sessionStartedAt: seat.created_at });
+    }
+    if (!this.runnerObservations) return null;
+    // Preserve all existing built-in collectors.
+    if (!seat || !seat.runtime || ["claude-code", "codex", "omp", "omp-tui", "terminal", "stub"].includes(seat.runtime)) return null;
+    if (seat.session_name !== sessionName) return this.unknownUsage("session_mismatch");
+    const read = this.runnerObservations.getRunnerObservation(nodeId, "context", { freshnessMs: FRESHNESS_THRESHOLD_MS, runtime: seat.runtime });
+    if (!read.report) return this.unknownUsage(read.reason === "stale" || read.reason === "session_mismatch" ? read.reason : "no_data");
+    const report = read.report, context = report.observations.context!;
+    const percent = context.usedPercentage ?? (context.usedTokens !== undefined && context.windowTokens !== undefined
+      ? context.usedTokens / context.windowTokens * 100 : null);
+    return { ...this.unknownUsage("window_capacity_unknown"),
+      availability: percent === null ? "unknown" : "known",
+      reason: percent === null ? (context.windowTokens === undefined ? "window_capacity_unknown" : "no_data") : null,
+      source: "runner_reported", usedPercentage: percent, remainingPercentage: percent === null ? null : 100 - percent,
+      contextWindowSize: context.windowTokens ?? null, totalInputTokens: context.inputTokens ?? null,
+      totalOutputTokens: context.outputTokens ?? null, currentUsage: context.usedTokens === undefined ? null : String(context.usedTokens),
+      sessionId: report.observations.session?.nativeRef ?? null, sessionName, sampledAt: report.occurredAt, fresh: true };
   }
 
   /** Get context usage for a single node. Session-aware: mismatched session returns unknown. */
   getForNode(nodeId: string, currentSessionName: string | null): ContextUsage {
     if (!currentSessionName) return this.unknownUsage("not_managed");
     currentSessionName = physicalSessionName(this.db, currentSessionName);
+    const reported = this.runnerUsage(nodeId, currentSessionName);
+    if (reported) return reported;
 
     const row = this.db.prepare("SELECT * FROM context_usage WHERE node_id = ?").get(nodeId) as ContextUsageRow | undefined;
-    if (!row) return this.unknownUsage("no_data");
+    if (!row || row.source === "runner_reported") return this.unknownUsage("no_data");
 
     // Session mismatch guard: prevent stale cross-session inheritance
     if (row.session_name && row.session_name !== currentSessionName) {
@@ -341,7 +486,7 @@ export class ContextUsageStore {
     // GHOST-STAGE (c-id): generation guard. Under handover the name is REUSED, so session_mismatch
     // passes while the table still holds the retiree's pre-boot reading (the mixed-gen window).
     // Reject readings from before the live occupant booted → insufficient-data, evaluate current-gen only.
-    if (this.isPriorGenerationReading(nodeId, row.sampled_at)) {
+    if (this.isPriorGenerationReading(nodeId, row)) {
       return this.unknownUsage("stale_generation");
     }
 
@@ -369,8 +514,10 @@ export class ContextUsageStore {
         continue;
       }
 
+      const reported = this.runnerUsage(entry.nodeId, entry.currentSessionName);
+      if (reported) { result.set(entry.nodeId, reported); continue; }
       const row = rowMap.get(entry.nodeId);
-      if (!row) {
+      if (!row || row.source === "runner_reported") {
         result.set(entry.nodeId, this.unknownUsage("no_data"));
         continue;
       }
@@ -381,7 +528,7 @@ export class ContextUsageStore {
       }
 
       // GHOST-STAGE (c-id): generation guard — see getForNode. Reject pre-boot (prior-gen) readings.
-      if (this.isPriorGenerationReading(entry.nodeId, row.sampled_at)) {
+      if (this.isPriorGenerationReading(entry.nodeId, row)) {
         result.set(entry.nodeId, this.unknownUsage("stale_generation"));
         continue;
       }
@@ -435,6 +582,9 @@ export class ContextUsageStore {
       totalInputTokens: row.total_input_tokens,
       totalOutputTokens: row.total_output_tokens,
       currentUsage: row.current_usage,
+      configuredBudget: row.source === "claude_statusline_json"
+        ? configuredBudget(row.configured_budget_tokens, row.context_window_size, row.current_usage) : null,
+      compactionUsedPercentage: row.compaction_used_percentage,
       transcriptPath: row.transcript_path,
       sessionId: row.session_id,
       sessionName: row.session_name,
@@ -453,8 +603,11 @@ export class ContextUsageStore {
     }
   }
 
-  private readCodexThread(threadId: string): CodexThreadRow | null {
-    for (const dbPath of this.resolveCodexStateDbPaths()) {
+  private readCodexThread(threadId: string, codexHome?: string): CodexThreadRow | null {
+    // A qualified seat read is confined to the same home as its PID/start-time evidence.
+    // Unqualified telemetry readers keep their existing multi-home discovery.
+    const paths = codexHome ? resolveCodexDbPaths("", "state", undefined, codexHome) : this.resolveCodexStateDbPaths();
+    for (const dbPath of paths) {
       try {
         const codexDb = new Database(dbPath, { readonly: true });
         try {
@@ -474,8 +627,8 @@ export class ContextUsageStore {
 
   private resolveCodexStateDbPaths(): string[] {
     const daemon = this.codexHome || this.codexHomeDir ? resolveCodexDbPaths(this.codexHomeDir ?? "", "state", undefined, this.codexHome) : [];
-    // A seat with its own CODEX_HOME keeps its threads there. A thread id is unique across homes, so each declared home is
-    // searched after the daemon's.
+    // Unqualified telemetry discovery searches declared homes after the daemon's.
+    // Qualified native-identity reads supply one explicit home instead (copies may share a UUID).
     const seats = declaredRuntimeHomes(this.db, "codex").flatMap(home => resolveCodexDbPaths("", "state", undefined, home));
     return [...new Set([...daemon, ...seats])];
   }
@@ -527,10 +680,59 @@ function clampPercentage(value: number): number {
   return Math.min(100, Math.max(0, value));
 }
 
+/** The percentage that predicts losing context, for compaction and context states: Claude's own compaction figure
+ *  where the sample carries one, else the full-window one. */
+export function compactionBasisPercentage(usage: Pick<ContextUsage, "usedPercentage" | "compactionUsedPercentage">): number | null {
+  return usage.compactionUsedPercentage ?? usage.usedPercentage;
+}
+
+/** Whether a sample can be read as a full-window measurement. A known sample carrying only Claude's compaction figure
+ *  cannot, so it neither raises nor clears a full-window finding. */
+export function hasFullWindowReading(usage: Pick<ContextUsage, "availability" | "usedPercentage" | "compactionUsedPercentage">): boolean {
+  return usage.availability === "known" && (usage.usedPercentage !== null || usage.compactionUsedPercentage == null);
+}
+
+/** From Claude Code 2.1.336 the status line's `used_percentage` counts against the auto-compact window (the full
+ *  window when auto-compact is off); before that, and when the version is unreadable, against the full window. */
+function countsAgainstCompactWindow(version: string | null | undefined): boolean {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(typeof version === "string" ? version : "");
+  if (!match) return false;
+  const [major, minor, patch] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 336)));
+}
+
+/** `total_input_tokens` as a whole percentage of the model's full window; null when either is unreadable. */
+function fullWindowPercentage(tokens: number | undefined, window: number | undefined): number | null {
+  if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0
+    || typeof window !== "number" || !Number.isFinite(window) || window <= 0) return null;
+  return clampPercentage(Math.round((tokens / window) * 100));
+}
+
 function safeHomeDir(): string | null {
   try {
     return os.homedir();
   } catch {
     return null;
   }
+}
+
+/** Derive a display-only ratio from the same sample as the raw percentage. */
+function configuredBudget(tokens: number | null | undefined, window: number | null | undefined, current: unknown): ContextUsage["configuredBudget"] {
+  if (typeof tokens !== "number" || !Number.isSafeInteger(tokens) || tokens <= 0 || tokens > 1000000
+    || typeof window !== "number" || !Number.isSafeInteger(window) || window <= 0 || tokens > window) return null;
+  let usage = current;
+  if (typeof usage === "string") {
+    try { usage = JSON.parse(usage); } catch { usage = null; }
+  }
+  let usedPercentage: number | null = null;
+  if (usage && typeof usage === "object" && !Array.isArray(usage)) {
+    const counts = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+      .map(key => (usage as Record<string, unknown>)[key]);
+    if (counts.every((count): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0)) {
+      const used = counts.reduce((sum, count) => sum + count, 0);
+      // Null/all-zero samples occur after compaction before the next response.
+      if (Number.isSafeInteger(used) && used > 0) usedPercentage = Math.round(used / tokens * 100);
+    }
+  }
+  return { tokens, usedPercentage, source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW" };
 }

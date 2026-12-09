@@ -7,9 +7,6 @@ import type { Database } from "better-sqlite3";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
@@ -19,6 +16,7 @@ import { telemetryRoutes } from "../src/routes/telemetry.js";
 import { UsageRequestStore } from "../src/domain/usage-request-store.js";
 import { UsageRequestIngestor } from "../src/domain/usage-request-ingest.js";
 import type { ReadinessResult } from "../src/domain/runtime-adapter.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("51-08 A1 wiring — the series accrues from the real poll tick", () => {
   let db: Database;
@@ -30,8 +28,7 @@ describe("51-08 A1 wiring — the series accrues from the real poll tick", () =>
   let providerRows: ProviderWindowSampleInput[];
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const rigRepo = new RigRepository(db);
     const sessionRegistry = new SessionRegistry(db);
     tmpDir = join(tmpdir(), `usage-samples-wiring-${process.pid}-${Math.random().toString(36).slice(2)}`);

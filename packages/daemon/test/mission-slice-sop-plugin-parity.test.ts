@@ -107,4 +107,19 @@ describe("scope convention teaching-site sweep", () => {
     expect(retire).not.toContain("MISSION_NOTES");
     expect(advisor).not.toContain("MISSION_NOTES");
   });
+
+  it("#2727 Finishing a slice checklist names the opt-in in-place delivered close path", () => {
+    const sop = read("packages/daemon/assets/plugins/openrig-core/skills/mission-slice-sop/SKILL.md");
+    expect(sop).toContain("--in-place");
+    expect(sop).toContain("--reason delivered");
+  });
+
+  it("a created queue row is owed work, and information travels as a message or a note", () => {
+    const sop = read("packages/daemon/assets/plugins/openrig-core/skills/mission-slice-sop/SKILL.md");
+    // The owner's open work includes every pending, in-progress or blocked row addressed to it (listOpenObligations),
+    // so the skill must not teach that a created row is only informational.
+    expect(sop).not.toMatch(/queue create`? row is informational/);
+    expect(sop).toContain("**A `rig queue create` row is work its owner owes**");
+    expect(sop).toContain("doesn't wake its owner");
+  });
 });

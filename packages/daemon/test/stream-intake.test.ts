@@ -3,15 +3,17 @@ import Database from "better-sqlite3";
 import { EventBus } from "../src/domain/event-bus.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { streamIntakeQitemId, StreamIntakeCoordinator, STREAM_INTAKE_TAG } from "../src/domain/stream-intake.js";
+import { formatIntakeNote, streamIntakeQitemId, streamIntakeRecord, StreamIntakeCoordinator, STREAM_INTAKE_TAG } from "../src/domain/stream-intake.js";
+import type { StreamItem } from "../src/domain/stream-store.js";
+import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
+import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
+import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { RUNNER_PERMIT_TAG } from "../src/domain/runner-permissions.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function setup() {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   const streamStore = new StreamStore(db, bus);
   const queueRepo = new QueueRepository(db, bus);
@@ -1157,4 +1159,114 @@ describe("StreamIntakeCoordinator with default-permit records", () => {
       c.stop();
     }
   });
+});
+
+describe("streamIntakeRecord: where intake recorded an item (rig stream show)", () => {
+  // Session names are made the way the product makes them.
+  const source = deriveCanonicalSessionName("dev", "build", "starter");
+
+  it("names the row an item opened or was added to, and nothing for an item intake never handled", async () => {
+    const { db, bus, streamStore, queueRepo } = setup();
+    const coordinator = new StreamIntakeCoordinator({ db, eventBus: bus, streamStore, queueRepo, destination: "queue.worker" });
+    coordinator.start();
+    try {
+      const first = streamStore.emit({ sourceSession: source, body: "one" });
+      await new Promise((r) => setTimeout(r, 50));
+      const second = streamStore.emit({ sourceSession: source, body: "two" });
+      await new Promise((r) => setTimeout(r, 50));
+      const row = streamIntakeQitemId(first.streamSortKey);
+      expect(streamIntakeRecord(db, first)).toEqual({ qitemId: row, how: "opened", state: "pending" });
+      expect(streamIntakeRecord(db, second)).toEqual({ qitemId: row, how: "folded", state: "pending" });
+    } finally {
+      coordinator.stop();
+    }
+    const later = streamStore.emit({ sourceSession: source, body: "after intake stopped" });
+    expect(streamIntakeRecord(db, later)).toBeNull();
+  });
+
+  it("still finds the note once retention has archived a closed intake row's transitions", async () => {
+    const { db, bus, streamStore, queueRepo } = setup();
+    const coordinator = new StreamIntakeCoordinator({ db, eventBus: bus, streamStore, queueRepo, destination: "queue.worker" });
+    coordinator.start();
+    try {
+      const first = streamStore.emit({ sourceSession: source, body: "one" });
+      await new Promise((r) => setTimeout(r, 50));
+      const second = streamStore.emit({ sourceSession: source, body: "two" });
+      await new Promise((r) => setTimeout(r, 50));
+      const row = streamIntakeQitemId(first.streamSortKey);
+      queueRepo.update({ qitemId: row, actorSession: deriveCanonicalSessionName("orch", "lead", "rig"), state: "done", closureReason: "no-follow-on" });
+      const swept = await runQueueRetentionSweep(db, { nowIso: new Date(Date.now() + 40 * 86_400_000).toISOString(), transitionsRetentionDays: 30 });
+      expect(swept.archivedQitems).toBeGreaterThan(0);
+      expect(db.prepare("SELECT COUNT(*) AS n FROM queue_transitions WHERE qitem_id = ?").get(row)).toEqual({ n: 0 });
+      expect(streamIntakeRecord(db, second)).toEqual({ qitemId: row, how: "folded", state: "done" });
+    } finally {
+      coordinator.stop();
+    }
+  });
+
+  it("matches an id with an emoji, and marks a match on an id the note had to cut as not exact", async () => {
+    const { db, bus, streamStore, queueRepo } = setup();
+    const coordinator = new StreamIntakeCoordinator({ db, eventBus: bus, streamStore, queueRepo, destination: "queue.worker" });
+    coordinator.start();
+    try {
+      const first = streamStore.emit({ sourceSession: source, body: "one" });
+      await new Promise((r) => setTimeout(r, 50));
+      const emoji = streamStore.emit({ streamItemId: "obs-\u{1F98A}-1", sourceSession: source, body: "two" });
+      const long = streamStore.emit({ streamItemId: `obs-${"x".repeat(126)}`, sourceSession: source, body: "three" });
+      await new Promise((r) => setTimeout(r, 50));
+      const row = streamIntakeQitemId(first.streamSortKey);
+      expect(streamIntakeRecord(db, emoji)).toEqual({ qitemId: row, how: "folded", state: "pending" });
+      expect(streamIntakeRecord(db, long)).toEqual({ qitemId: row, how: "folded", state: "pending", exact: false });
+    } finally {
+      coordinator.stop();
+    }
+  });
+
+  it("counts only intake's own note for exactly this item", () => {
+    const { db, queueRepo } = setup();
+    const id = "qitem-stream-intake-0000000000000000";
+    const note = (streamItemId: string) => formatIntakeNote({ streamItemId, sourceSession: source } as StreamItem, false);
+    db.transaction(() => queueRepo.createWithinTransaction({ qitemId: id, sourceSession: OPENRIG_SENDER, destinationSession: "queue.worker",
+      body: "intake", summary: "intake", tags: [STREAM_INTAKE_TAG], priority: "routine" }))();
+    queueRepo.update({ qitemId: id, actorSession: OPENRIG_SENDER, transitionNote: note("obs-10") });
+    // A person quoting the note isn't intake recording it.
+    queueRepo.update({ qitemId: id, actorSession: deriveCanonicalSessionName("qa", "one", "rig"), transitionNote: note("obs-1") });
+    expect(streamIntakeRecord(db, { streamItemId: "obs-1", streamSortKey: "k-1" })).toBeNull();
+    expect(streamIntakeRecord(db, { streamItemId: "obs-10", streamSortKey: "k-10" })).toEqual({ qitemId: id, how: "folded", state: "pending" });
+  });
+  it("an urgent update that promotes a row found at the seat's other address still wakes the seat (the wake is checked against the row's own address)", async () => {
+    const db = cloneAllMigrationsTestDb();
+    const bus = new EventBus(db);
+    const streamStore = new StreamStore(db, bus);
+    const logical = "intake-worker@rig", physical = "rig-intake-worker-1@rig";
+    const sends: Array<{ to: string; current: boolean | undefined }> = [];
+    const transport = {
+      send: async (to: string, _text: string, opts?: { notificationCurrent?: () => boolean }) => {
+        sends.push({ to, current: opts?.notificationCurrent?.() });
+        return { ok: true, verified: true, sent: true, inputPhase: "written" as const, sessionName: to };
+      },
+    };
+    const queueRepo = new QueueRepository(db, bus, { transport, resolveSessionAddresses: (n) => [logical, physical].includes(n) ? [logical, physical] : [n] });
+    let configured = logical;
+    const coordinator = new StreamIntakeCoordinator({ db, eventBus: bus, streamStore, queueRepo, destination: () => configured });
+    coordinator.start();
+    try {
+      streamStore.emit({ sourceSession: "dev@rig", body: "Routine observation" });
+      await vi.waitFor(() => expect(queueRepo.list({ destinationSession: logical })).toHaveLength(1));
+      const id = queueRepo.list({ destinationSession: logical })[0]!.qitemId;
+      expect(queueRepo.getById(id)?.destinationSession).toBe(logical);
+      await vi.waitFor(() => expect(sends.length).toBeGreaterThan(0));
+      sends.length = 0;
+      // The setting now names the same seat by its other address; the pending row is found there and promoted.
+      configured = physical;
+      streamStore.emit({ sourceSession: "dev@rig", body: "Urgent update", hintUrgency: "critical" });
+      await vi.waitFor(() => expect(queueRepo.getById(id)?.priority).toBe("urgent"));
+      await vi.waitFor(() => expect(sends.length).toBeGreaterThan(0));
+      expect(sends.map((x) => x.current)).toEqual([true]);
+      expect(sends[0]!.to).toBe(logical);
+    } finally {
+      coordinator.stop();
+    }
+  });
+
 });

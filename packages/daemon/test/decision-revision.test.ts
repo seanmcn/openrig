@@ -2,10 +2,7 @@
 // revision runs only on that decision. Real SQLite (all migrations), the real queue, the Mission Control route and write
 // contract, and the queue's single-row read; the route-wiring cells stub the contract and the remote fetch. Nothing native.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
@@ -13,6 +10,7 @@ import { MissionControlActionLog } from "../src/domain/mission-control/mission-c
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = "human-test@external", OTHER = "human-other@external", ASKER = "requester@test-rig";
 const person = (entityId: string, address: string) => ({ entityId, class: "human" as const, displayName: entityId, address,
@@ -30,7 +28,7 @@ const closes: Array<() => void> = [];
 afterEach(() => { for (const close of closes.splice(0)) close(); });
 
 function fixture() {
-  const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
+  const db = cloneAllMigrationsTestDb(); const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry,
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
   const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });
@@ -192,6 +190,21 @@ describe("an opt-in decision revision on the settling verbs (#2446)", () => {
       .toMatchObject({ status: 200, body: { closedQitem: { state: "blocked" }, revisionNote: expect.stringContaining("isn't checked for hold") } });
   });
 
+  it("a legacy partial-answer retry cannot reconcile an older operation after another person finishes, even with app-only fields", async () => {
+    const f = fixture(); const id = await f.ask();
+    const request = { verb: "answer", qitemId: id, questionId: "q1", optionId: "yes",
+      expectedRevision: await f.revision(id), auditNotes: { operationId: "partial-answer" } };
+    expect(await f.act(request)).toMatchObject({ status: 200, body: { answer: { outcome: "recorded" } } });
+    expect(await f.act({ verb: "answer", qitemId: id, actorSession: OTHER, questionId: "q2", optionId: "no" }))
+      .toMatchObject({ status: 200, body: { closedQitem: { state: "done" } } });
+    const before = f.written(id);
+    for (const appSubmission of [undefined, {}]) {
+      expect(await f.act({ ...request, ...(appSubmission ? { appSubmission } : {}) }))
+        .toMatchObject({ status: 409, body: { error: "decision_revision_changed" } });
+      expect(f.written(id)).toEqual(before);
+    }
+  });
+
   it("a summary, a wake or a claim leaves the revision alone", async () => {
     const f = fixture(); const id = await f.ask();
     const read = await f.revision(id);
@@ -295,7 +308,7 @@ describe("an opt-in decision revision on the settling verbs (#2446)", () => {
         verb: "answer",
         qitemId: id,
         actorSession: PERSON,
-        decision: "Ship Option A",
+        decision: "Ship Option A", closeAsk: true,
         expectedRevision: read as string,
         auditNotes: { operationId: "relay-close-audit-op-1" },
       }),
@@ -310,7 +323,7 @@ describe("an opt-in decision revision on the settling verbs (#2446)", () => {
       await f.act({
         verb: "answer",
         qitemId: id,
-        decision: "Different words",
+        decision: "Different words", closeAsk: true,
         expectedRevision: read,
         auditNotes: { operationId: "relay-close-audit-op-1" },
       }),
@@ -319,7 +332,7 @@ describe("an opt-in decision revision on the settling verbs (#2446)", () => {
     const retry = await f.act({
       verb: "answer",
       qitemId: id,
-      decision: "Ship Option A",
+      decision: "Ship Option A", closeAsk: true,
       expectedRevision: read,
       auditNotes: { operationId: "relay-close-audit-op-1" },
     });

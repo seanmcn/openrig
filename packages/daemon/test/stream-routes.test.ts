@@ -14,6 +14,7 @@ import { i3IdentityProvenanceSchema } from "../src/db/migrations/067_i3_identity
 import { EventBus } from "../src/domain/event-bus.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { streamRoutes } from "../src/routes/stream.js";
+import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 import { expectLimitParsing } from "./helpers/limit-query-cases.js";
 
 function buildApp(opts: { eventBus: EventBus; streamStore: StreamStore }): Hono {
@@ -165,6 +166,82 @@ describe("stream routes", () => {
     expect(((await afterArchive.json()) as Array<{ body: string }>).map((item) => item.body)).toEqual([
       "item-2", "item-3", "item-4", "item-5", "item-6",
     ]);
+  });
+
+  it("metadata lists preserve filters, order, pagination and archive visibility without body text", async () => {
+    const emit = (streamItemId: string, sourceSession = "alice@rig", hintDestination = "bob@rig", hintTags = ["context"]) =>
+      store.emit({ streamItemId, sourceSession, body: `private observation ${streamItemId}`,
+        hintDestination, hintTags, hintType: "question", hintUrgency: "urgent", interrupt: true });
+    const first = emit("first");
+    const second = emit("second");
+    const third = emit("third");
+    const archived = emit("archived");
+    emit("wrong-source", "carol@rig");
+    emit("wrong-destination", "alice@rig", "dave@rig");
+    emit("wrong-tag", "alice@rig", "bob@rig", ["context-extra"]);
+    // Equal emission times exercise the sort-key tie break. Time-window endpoints are inclusive.
+    db.prepare("UPDATE stream_items SET ts_emitted = ?").run("2026-08-03T09:00:00.000Z");
+    db.prepare("UPDATE stream_items SET ts_emitted = ? WHERE stream_item_id = ?")
+      .run("2026-08-03T10:00:00.000Z", third.streamItemId);
+    store.archive(archived.streamItemId);
+    const filters = "sourceSession=alice%40rig&hintDestination=bob%40rig&hintTag=context";
+    const cases: Array<[string, string[]]> = [
+      [filters, ["first", "second", "third"]],
+      [`${filters}&limit=1`, ["first"]],
+      [`${filters}&afterSortKey=${first.streamSortKey}&limit=1`, ["second"]],
+      [`${filters}&afterSortKey=${second.streamSortKey}`, ["third"]],
+      [`${filters}&afterSortKey=${third.streamSortKey}`, []],
+      [`${filters}&direction=latest&limit=2`, ["second", "third"]],
+      [`${filters}&since=2026-08-03T10:00:00Z&until=2026-08-03T10:00:00Z`, ["third"]],
+      [`${filters}&includeArchived=true`, ["first", "second", "archived", "third"]],
+    ];
+    for (const [query, ids] of cases) {
+      const res = await app.request(`/api/stream/list/metadata?${query}`);
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text).not.toContain("private observation");
+      expect(text).not.toMatch(/body|excerpt/i);
+      const metadata: Array<Record<string, unknown>> = JSON.parse(text);
+      expect(metadata.map(item => item.streamItemId)).toEqual(ids);
+      const full = await app.request(`/api/stream/list?${query}`);
+      const items: Array<Record<string, unknown>> = await full.json();
+      expect(items.map(item => item.streamItemId)).toEqual(ids);
+      expect(items.every(item => typeof item.body === "string")).toBe(true);
+      expect(metadata).toEqual(items.map(item => ({
+        streamItemId: item.streamItemId, tsEmitted: item.tsEmitted, streamSortKey: item.streamSortKey,
+        sourceSession: item.sourceSession, format: item.format, hintType: item.hintType,
+        hintUrgency: item.hintUrgency, hintDestination: item.hintDestination, hintTags: item.hintTags,
+        interrupt: item.interrupt, archivedAt: item.archivedAt,
+      })));
+    }
+  });
+
+  it("metadata lists omit truncated bodies and keep full reads unchanged", async () => {
+    const item = store.emit({ sourceSession: "alice@rig", body: "private-observation".repeat(2000) });
+    const res = await app.request("/api/stream/list/metadata");
+    const text = await res.text();
+    expect(res.status).toBe(200);
+    expect(text).not.toMatch(/body|excerpt|private-observation|truncated by OpenRig/i);
+    expect(JSON.parse(text)).toEqual([{
+      streamItemId: item.streamItemId, tsEmitted: item.tsEmitted, streamSortKey: item.streamSortKey,
+      sourceSession: "alice@rig", format: "text", hintType: null, hintUrgency: null,
+      hintDestination: null, hintTags: null, interrupt: false, archivedAt: null,
+    }]);
+    const full = await app.request(`/api/stream/${item.streamItemId}`);
+    expect(await full.json()).toMatchObject({ body: item.body });
+  });
+
+  it("metadata lists keep list validation and expired-cursor errors", async () => {
+    for (const query of ["limit=invalid", "direction=sideways", "direction=latest&afterSortKey=k1",
+      "since=not-a-time", "until=not-a-time", "since=2026-02-30T00:00:00Z",
+      "until=2026-08-03T09:00:00.0009Z",
+      "since=2026-08-03T10:00:00Z&until=2026-08-03T09:00:00Z", "afterSortKey=missing"]) {
+      const full = await app.request(`/api/stream/list?${query}`);
+      const metadata = await app.request(`/api/stream/list/metadata?${query}`);
+      expect(metadata.status).toBe(query === "afterSortKey=missing" ? 410 : 400);
+      expect(metadata.status).toBe(full.status);
+      expect(await metadata.json()).toEqual(await full.json());
+    }
   });
 
   it("GET /api/stream/list rejects invalid or ambiguous direction input", async () => {
@@ -332,5 +409,13 @@ describe("stream routes", () => {
     } finally {
       await res.body?.cancel();
     }
+  });
+
+  it("GET /api/stream/:id/intake says where intake recorded the item: null when it didn't, 404 for an unknown item", async () => {
+    const item = store.emit({ sourceSession: deriveCanonicalSessionName("dev", "build", "starter"), body: "obs" });
+    const res = await app.request(`/api/stream/${item.streamItemId}/intake`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ streamItemId: item.streamItemId, intake: null });
+    expect((await app.request("/api/stream/no-such-item/intake")).status).toBe(404);
   });
 });

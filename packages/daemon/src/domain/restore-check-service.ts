@@ -6,7 +6,11 @@ import { existsSync, accessSync, constants } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { getCompatibleOpenRigPath } from "../openrig-compat.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry } from "./builtin-startup-files.js";
-import { validatePreRestore } from "./restore-preconditions.js";
+import { SEAT_STARTUP_BLOCKERS, validatePreRestore } from "./restore-preconditions.js";
+import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
+import { compareConversations, describeSharedConversation, describeUnavailable, holdsRecordedConversation } from "./shared-conversation.js";
+import type { readRestorePoolState } from "./seat-pool-slots.js";
 import type { CurrentStateRehydrateEligibility } from "./rehydrate-eligibility.js";
 import type { Snapshot, RigServicesRecord, SeatIdentityVerdict } from "./types.js";
 
@@ -128,6 +132,8 @@ export interface StartupContextProjectionEntry {
   category?: string | null;
   sourcePath?: string | null;
   resourceType?: string | null;
+  /** The resource as the spec named it; a plugin selected under the OpenRig home reads `openrig-home:<path>`. */
+  resourcePath?: string | null;
 }
 
 export interface QueueStoreProbeResult {
@@ -175,8 +181,14 @@ export interface RestoreCheckOpts {
 
 // --- Deps (framework-free per ADR-0001; reads from existing projections per ADR-0002) ---
 
+/** A drained seat pool agent, which the pool brings back, or a seat a person stopped before its first start, which
+ *  stays down until someone starts it. Restore starts neither. */
+export type KeptDownReason = "drained-pool-agent" | "stopped-before-first-start";
+
 export interface NodeInventoryEntry {
   codexConfigProfile?: string | null;
+  /** Why restore keeps this seat down, from this check's pool observation and stop records; never persisted on the node. */
+  keptDownForRestore?: KeptDownReason;
   nodeId?: string | null;
   rigId: string;
   rigName: string;
@@ -193,6 +205,8 @@ export interface NodeInventoryEntry {
   tmuxAttachCommand: string | null;
   latestError: string | null;
   cwd?: string | null;
+  /** An external CLI attachment is kept by restore (left_attached), not restarted. */
+  attachmentType?: string | null;
   /** The seat's recorded restore choice and resume token (the inventory carries them). */
   restorePolicy?: string | null;
   resumeType?: string | null;
@@ -202,6 +216,13 @@ export interface NodeInventoryEntry {
 /** The restore's own resume rule: a seat with a resume token, a resume type and the resume policy resumes. */
 function seatResumes(node: NodeInventoryEntry): boolean {
   return !!node.resumeToken && !!node.resumeType && node.resumeType !== "none" && node.runtime !== "terminal"
+    && (node.restorePolicy ?? "resume_if_possible") === "resume_if_possible";
+}
+
+/** Restore's pre-launch stop: a resume-policy seat that had a session but has no resume token stops for a decision before
+ *  anything starts, whatever its saved startup context. A terminal seat starts fresh instead. */
+function restoreStopsWithoutResumeToken(node: NodeInventoryEntry): boolean {
+  return !!node.sessionStatus && !node.resumeToken && node.runtime !== "terminal"
     && (node.restorePolicy ?? "resume_if_possible") === "resume_if_possible";
 }
 
@@ -217,10 +238,19 @@ export interface RestoreCheckDeps {
   /** Get the newest snapshot for exact restore planning when available */
   getLatestSnapshot?: (rigId: string) => { id: string; kind: string } | null;
   /** Exact ordinary-restore input; never captures an auto-rehydrate snapshot. */
+  /** The latest recorded topology roster (node ids), which a current-state restore uses; null when none is recorded. It
+   *  throws when the recorded roster is malformed, and the rig's restore inputs read as unknown. */
+  getMaterializedRoster?: (rigId: string) => string[] | null;
   getRestoreInputs: (rigId: string) =>
-    | { snapshot: Pick<Snapshot, "id" | "kind" | "data">; servicesRecord: RigServicesRecord | null }
-    | { currentStateRehydrate: CurrentStateRehydrateEligibility; reason: string }
-    | { unavailable: string };
+    | { snapshot: Pick<Snapshot, "id" | "kind" | "data">; servicesRecord: RigServicesRecord | null;
+      poolState?: ReturnType<typeof readRestorePoolState>;
+      /** The node ids of the seats stopped before their first start (seatsStoppedBeforeStart). */
+      stoppedBeforeStart?: ReadonlySet<string> }
+    | { currentStateRehydrate: CurrentStateRehydrateEligibility; reason: string;
+      poolState?: ReturnType<typeof readRestorePoolState>; stoppedBeforeStart?: ReadonlySet<string>;
+      /** The members outside the rig's recorded roster, which a current-state rehydrate leaves as they are. */
+      notRestoredNodeIds?: string[] }
+    | { unavailable: string; poolState?: ReturnType<typeof readRestorePoolState>; stoppedBeforeStart?: ReadonlySet<string> };
   /** Probe daemon health: returns { healthy: boolean; evidence: string } */
   probeDaemonHealth: () => { healthy: boolean; evidence: string };
   /** Filesystem probes */
@@ -249,8 +279,7 @@ interface RigRollupInput {
 interface RecoveryRigInput {
   rigId: string;
   rigName: string;
-  expectedNodes: number;
-  runningReadyNodes: number;
+  needsRecovery: boolean;
   blockingChecks: CheckEntry[];
   latestSnapshot: { id: string; kind: string } | null;
   snapshotLookupError?: string;
@@ -264,6 +293,17 @@ interface HostInfraCheckResult {
 // --- Service ---
 
 const DAEMON_HEALTHY_PATTERN = /^Daemon running\b/m;
+/** A seat attached from an outside program (rig attach) counts as it did while its record read running: restore leaves it
+ *  attached, so a routine poll, the startup-context check and the recovery count have nothing to bring back for it. The
+ *  seat's own readiness line still says restore leaves it as it is. */
+function runningOrAttached(node: Pick<NodeInventoryEntry, "sessionStatus">): boolean {
+  return node.sessionStatus === "running" || node.sessionStatus === "attached";
+}
+
+function isRunningReady(node: Pick<NodeInventoryEntry, "canonicalSessionName" | "sessionStatus" | "startupStatus">): boolean {
+  return Boolean(node.canonicalSessionName) && runningOrAttached(node) && node.startupStatus === "ready";
+}
+
 export class RestoreCheckService {
   private deps: RestoreCheckDeps;
 
@@ -313,6 +353,7 @@ export class RestoreCheckService {
       ]);
     }
 
+    const allRigs = rigs;
     if (opts.rig) {
       rigs = rigs.filter((r) => r.name === opts.rig);
       if (rigs.length === 0) {
@@ -350,19 +391,25 @@ export class RestoreCheckService {
       // No added snapshot/history read on a routine status poll for an all-ready rig.
       // Explicit restore-check still assesses its next restore, even while it is running.
       let preconditionError: string | undefined;
-      const allReady = nodes.length > 0 && nodes.every((node) =>
-        Boolean(node.canonicalSessionName) && node.sessionStatus === "running" && node.startupStatus === "ready"
-      );
+      let notRestored: ReadonlySet<string> | undefined;
+      let restoreRoster: Set<string> | null | undefined;
+      const allReady = nodes.length > 0 && nodes.every(isRunningReady);
       if (!opts.recoveryOnly || !allReady) {
         const preconditions = this.checkRestorePreconditions(rig, nodes);
         checks.push(preconditions.check);
         rigChecks.push(preconditions.check);
         preconditionError = preconditions.error;
+        notRestored = preconditions.notRestored;
+        restoreRoster = preconditions.roster;
+        nodes = nodes.map(node => {
+          const keptDown = preconditions.keptDown?.get(node.logicalId);
+          return keptDown ? { ...node, keptDownForRestore: keptDown } : node;
+        });
         restoreInputsByRig.set(rig.rigId, { snapshot: preconditions.snapshot, error: preconditions.error });
       }
 
       for (const node of nodes) {
-        const readinessCheck = this.checkSeatReadiness(node);
+        const readinessCheck = this.checkSeatReadiness(node, rig.name, restoreRoster, preconditionError !== undefined);
         checks.push(readinessCheck);
         rigChecks.push(readinessCheck);
 
@@ -376,20 +423,25 @@ export class RestoreCheckService {
         // are not skipping (full, --ready/includeReady, or a non-ready seat).
         const omitReadyDetail = opts.compact && !opts.includeReady && readinessCheck.status === "green";
 
-        const startupContextCheck = this.checkStartupContext(node, rig.name);
+        const startupContextCheck = this.checkStartupContext(node, rig.name, notRestored);
         if ("unknownChecks" in startupContextCheck) {
           return this.buildUnknown([
             ...checks,
             ...startupContextCheck.unknownChecks,
           ]);
         }
-        rigChecks.push(startupContextCheck.check);
+        // Restore doesn't launch a seat it leaves as it is, so that seat's missing startup inputs are a caveat, not a blocker.
+        const leaves = this.restoreLeaves(node, restoreRoster);
+        const contextCheck: CheckEntry = leaves && startupContextCheck.check.status === "red"
+          ? { ...startupContextCheck.check, status: "yellow", evidence: `${startupContextCheck.check.evidence}. Restore doesn't launch this seat (${leaves}), so this doesn't block a restore.` }
+          : startupContextCheck.check;
+        rigChecks.push(contextCheck);
         if (omitReadyDetail) {
           // Not emitted (AC-4 token-safe), but counts toward the top-level
           // verdict/readiness/counts (rev1-r2 no-false-ready).
-          deferredAssessmentChecks.push(startupContextCheck.check);
+          deferredAssessmentChecks.push(contextCheck);
         } else {
-          checks.push(startupContextCheck.check);
+          checks.push(contextCheck);
         }
 
         // AC-4 / FR-3: default compact does NOT assemble the rest of the
@@ -421,14 +473,19 @@ export class RestoreCheckService {
       rigRollupInputs.push({ rig, nodes, checks: rigChecks, preconditionError });
     }
 
-    const rigRollups = rigRollupInputs.map((input) => this.buildRigRollup(input));
-    for (const rollup of rigRollups) {
+    if (!opts.recoveryOnly) {
+      checks.push(...this.checkSharedConversations(rigRollupInputs, allRigs));
+    }
+
+    const rigRollups: RigRestoreRollup[] = [];
+    for (const input of rigRollupInputs) {
+      const rollup = this.buildRigRollup(input);
+      rigRollups.push(rollup);
       const latestSnapshot = restoreInputsByRig.get(rollup.rigId) ?? this.inspectLatestSnapshot(rollup.rigId);
       recoveryRigInputs.push({
         rigId: rollup.rigId,
         rigName: rollup.rigName,
-        expectedNodes: rollup.expectedNodes,
-        runningReadyNodes: rollup.runningReadyNodes,
+        needsRecovery: input.nodes.some(node => !node.keptDownForRestore && !isRunningReady(node)),
         blockingChecks: rollup.blockingChecks,
         latestSnapshot: latestSnapshot.snapshot,
         snapshotLookupError: latestSnapshot.error,
@@ -441,22 +498,48 @@ export class RestoreCheckService {
   private checkRestorePreconditions(rig: { rigId: string; name: string }, inventory: NodeInventoryEntry[]): {
     check: CheckEntry;
     snapshot: { id: string; kind: string } | null;
+    /** The members outside the snapshot's roster: restore leaves them as they are. */
+    notRestored?: ReadonlySet<string>;
+    keptDown?: ReadonlyMap<string, KeptDownReason>;
+    /** The node ids restore would start from (its intended roster); null when every current seat is in it, or unknown. */
+    roster?: Set<string> | null;
     error?: string;
   } {
     const check = `rig.${rig.name}.restore-preconditions`;
+    // A later input-inspection failure cannot revoke an already observed pool fact or stop record.
+    const keptDown = new Map<string, KeptDownReason>();
+    let poolWarnings: readonly string[] = [];
     try {
       const input = this.deps.getRestoreInputs(rig.rigId);
+      // The pool's reason comes first for a seat in both sets.
+      for (const logicalId of input.poolState?.drainedByLogicalId.keys() ?? []) keptDown.set(logicalId, "drained-pool-agent");
+      for (const node of inventory) {
+        if (node.nodeId && input.stoppedBeforeStart?.has(node.nodeId) && !keptDown.has(node.logicalId)) {
+          keptDown.set(node.logicalId, "stopped-before-first-start");
+        }
+      }
+      poolWarnings = input.poolState?.warnings ?? [];
       if ("unavailable" in input) throw new Error(input.unavailable);
       if ("currentStateRehydrate" in input) {
-        const { ok, blockers } = input.currentStateRehydrate;
+        const { ok, blockers, awaitingDecision, noSeatStarts } = input.currentStateRehydrate;
+        const recorded = this.deps.getMaterializedRoster?.(rig.rigId) ?? null;
+        const waiting = !awaitingDecision?.length ? ""
+          : noSeatStarts ? ` It would start no seat; every seat would wait for a decision: ${awaitingDecision.join("; ")}.`
+          : ` It would not start every seat: ${awaitingDecision.join("; ")}.`;
         return {
           snapshot: null,
+          keptDown,
+          ...(input.notRestoredNodeIds ? { notRestored: new Set(input.notRestoredNodeIds) } : {}),
+          roster: recorded ? new Set(recorded) : null,
           check: {
             check,
             status: ok ? "yellow" : "red",
-            evidence: ok
-              ? `${input.reason}; restore inputs not inspected. Current-state rehydrate is eligible to attempt: ordinary rig up would capture current state. This does not validate that future snapshot or prove native continuity.`
+            evidence: [
+              ok
+              ? `${input.reason}; restore inputs not inspected. Current-state rehydrate is eligible to attempt: ordinary rig up would capture current state. This does not validate that future snapshot or prove native continuity.${waiting}`
               : `${input.reason}; current-state rehydrate is not eligible: ${blockers.join("; ")}`,
+              ...poolWarnings,
+            ].join("; "),
             remediation: "Inspect the rig's persisted state before choosing manual recovery",
             remediationSafe: true,
           },
@@ -465,13 +548,34 @@ export class RestoreCheckService {
       const validation = validatePreRestore(input.snapshot.data, {
         fsOps: { exists: this.deps.exists },
         servicesRecord: input.servicesRecord,
+        keptDownLogicalIds: [...keptDown.keys()],
         currentRuntimes: Object.fromEntries(inventory.map((current) => [current.logicalId, current.runtime])),
+        currentRestorePolicies: Object.fromEntries(inventory.map(current => [current.logicalId, current.restorePolicy])),
         currentCodexProfiles: Object.fromEntries(inventory.filter((current) => current.codexConfigProfile !== undefined)
           .map((current) => [current.logicalId, current.codexConfigProfile!])),
+        // the shared-conversation report names the seats a restore would resume by their current record, as it names
+        // every other agent (the maintainer's review of #3250)
+        currentStatuses: Object.fromEntries(inventory.map((current) => [current.logicalId, current.sessionStatus ?? null])),
+        // a seat kept attached to an external CLI is not launched by restore: it is not one of the seats it resumes
+        attachedLogicalIds: inventory.filter((current) => seatProcessOwner(resolveSeatKind(current.attachmentType)) === "external")
+          .map((current) => current.logicalId),
       });
-      const { blockers, warnings } = validation;
+      // The membership restore itself uses: the snapshot's roster, or a pre-roster snapshot's own nodes.
+      const roster = new Set(resolveSnapshotRestoreTopology(input.snapshot.data).intendedRoster.map((entry) => entry.nodeId));
+      // A seat's own startup blocker holds only a seat restore launches. For one restore leaves as it is, it's a caveat.
+      const leftNodeIds = new Set(inventory.filter((node) => node.nodeId && this.restoreLeaves(node, roster)).map((node) => node.nodeId));
+      const leftBlockers = validation.blockers.filter((blocker) => SEAT_STARTUP_BLOCKERS.has(blocker.code) && !!blocker.nodeId && leftNodeIds.has(blocker.nodeId));
+      const blockers = validation.blockers.filter((blocker) => !leftBlockers.includes(blocker));
+      const warnings = [
+        ...poolWarnings,
+        ...validation.warnings,
+        ...leftBlockers.map((blocker) => `${blocker.code}: ${blocker.message} (restore doesn't launch this seat, so this doesn't block a restore)`),
+      ];
       return {
         snapshot: { id: input.snapshot.id, kind: input.snapshot.kind },
+        keptDown,
+        roster,
+        notRestored: new Set(inventory.flatMap((current) => current.nodeId && !roster.has(current.nodeId) ? [current.nodeId] : [])),
         check: {
           check,
           status: blockers.length > 0 ? "red" : warnings.length > 0 ? "yellow" : "green",
@@ -488,7 +592,8 @@ export class RestoreCheckService {
       return {
         snapshot: null,
         error,
-        check: { check, status: "yellow", evidence: error, remediation: "Inspect the rig's restore snapshot and persisted inputs before trusting restore", remediationSafe: true },
+        keptDown,
+        check: { check, status: "yellow", evidence: [error, ...poolWarnings].join("; "), remediation: "Inspect the rig's restore snapshot and persisted inputs before trusting restore", remediationSafe: true },
       };
     }
   }
@@ -837,6 +942,7 @@ export class RestoreCheckService {
     if (this.deps.exists(transcriptPath)) {
       return { check, status: "green", evidence: `Transcript exists at ${transcriptPath}`, remediation: "" };
     }
+    if (node.keptDownForRestore && !runningOrAttached(node)) return this.keptDownCheck(check, node);
     return {
       check, status: "yellow",
       evidence: `Transcript missing: ${transcriptPath}`,
@@ -845,9 +951,49 @@ export class RestoreCheckService {
     };
   }
 
-  private checkSeatReadiness(node: NodeInventoryEntry): CheckEntry {
+  /** Why restore leaves a seat as it is, if it does: an external CLI attachment it keeps, or a seat outside the roster it
+   *  restores. Restore doesn't launch such a seat. */
+  private restoreLeaves(node: NodeInventoryEntry, roster: Set<string> | null | undefined): string | null {
+    if (node.keptDownForRestore === "drained-pool-agent") return "it's a drained seat pool agent, kept down until the pool brings it back";
+    if (node.keptDownForRestore === "stopped-before-first-start") return "it was stopped before its first start, and stays down until someone starts it";
+    if (node.attachmentType === "external_cli") return "it's attached as an external CLI, and restore keeps that attachment";
+    if (roster && node.nodeId && !roster.has(node.nodeId)) {
+      return "it isn't in the roster this restore uses (it was added or claimed after that roster was recorded)";
+    }
+    return null;
+  }
+
+  /** What restore does with a seat that isn't running and ready: leaves it as it is, brings it back (saved startup context,
+   *  or a resume), can't be told because restore's inputs couldn't be read, or none of these (null). */
+  private restoreFate(node: NodeInventoryEntry, roster: Set<string> | null | undefined, inputsUnknown: boolean):
+    { leaves: string } | { brings: string } | { unknown: string } | null {
+    const leaves = this.restoreLeaves(node, roster);
+    if (leaves) return { leaves };
+    if (inputsUnknown) return { unknown: "restore's inputs couldn't be read, so what restore does with this seat is unknown" };
+    if (restoreStopsWithoutResumeToken(node)) return null;
+    if (node.nodeId && this.deps.getStartupContext(node.nodeId).status === "ok") return { brings: "restore brings it back from its saved startup context" };
+    if (seatResumes(node)) return { brings: "restore tries its saved conversation" };
+    return null;
+  }
+
+  private keptDownCheck(check: string, node: NodeInventoryEntry): CheckEntry {
+    const session = node.canonicalSessionName ?? node.logicalId;
+    return {
+      check,
+      status: "yellow",
+      evidence: node.keptDownForRestore === "stopped-before-first-start"
+        ? `Restore doesn't start or restart ${session}: stopped before its first start, not started. `
+          + `Start it with: rig launch ${shellQuote(node.rigName)} ${shellQuote(node.logicalId)}`
+        : `Restore doesn't start or restart ${session}: drained pool agent, not started.`,
+      remediation: "",
+      remediationSafe: false,
+    };
+  }
+
+  private checkSeatReadiness(node: NodeInventoryEntry, rigName: string, roster?: Set<string> | null, inputsUnknown = false): CheckEntry {
     const session = node.canonicalSessionName ?? node.logicalId;
     const check = `seat.${session}.readiness`;
+    if (node.keptDownForRestore && !runningOrAttached(node)) return this.keptDownCheck(check, node);
 
     if (!node.canonicalSessionName) {
       return {
@@ -873,8 +1019,39 @@ export class RestoreCheckService {
       };
     }
 
-    if (node.sessionStatus !== "running" || node.startupStatus !== "ready") {
+    if (!isRunningReady(node)) {
       const latestError = node.latestError ? ` latestError=${node.latestError}` : "";
+      // A seat restore leaves or brings back is named here, not a blocker for the whole rig; only a seat restore itself
+      // can't bring back stays red.
+      // A running seat that isn't ready (a failed start, attention, an identity question) isn't restore's to restart.
+      const fate = node.sessionStatus === "running" ? null : this.restoreFate(node, roster, inputsUnknown);
+      if (fate && "leaves" in fate) {
+        return {
+          check,
+          status: "yellow",
+          evidence: `Seat not running/ready: sessionStatus=${node.sessionStatus ?? "unknown"} startupStatus=${node.startupStatus ?? "unknown"}${latestError}. Restore leaves this seat as it is: ${fate.leaves}.`,
+          remediation: "Restore won't start this seat; start or reattach it yourself if you need it running",
+          remediationSafe: false,
+        };
+      }
+      if (fate && "unknown" in fate) {
+        return {
+          check,
+          status: "yellow",
+          evidence: `Seat not running/ready: sessionStatus=${node.sessionStatus ?? "unknown"} startupStatus=${node.startupStatus ?? "unknown"}${latestError}; ${fate.unknown}.`,
+          remediation: "Inspect the rig's restore snapshot and persisted inputs, then rerun rig restore-check",
+          remediationSafe: true,
+        };
+      }
+      if (fate && "brings" in fate) {
+        return {
+          check,
+          status: "yellow",
+          evidence: `Seat not running/ready: sessionStatus=${node.sessionStatus ?? "unknown"} startupStatus=${node.startupStatus ?? "unknown"}${latestError}; ${fate.brings}.`,
+          remediation: `Preview what restore would do for this seat with: rig up ${shellQuote(rigName)} --existing --plan`,
+          remediationSafe: true,
+        };
+      }
       return {
         check,
         status: "red",
@@ -884,6 +1061,17 @@ export class RestoreCheckService {
       };
     }
 
+    // Running and ready now; name what restore would do when it leaves this seat as it is.
+    const leaves = this.restoreLeaves(node, roster);
+    if (leaves) {
+      return {
+        check,
+        status: "yellow",
+        evidence: `Seat running and ready: ${node.canonicalSessionName}. Restore leaves this seat as it is: ${leaves}.`,
+        remediation: "Nothing to fix now. Restore won't start or restart this seat.",
+        remediationSafe: true,
+      };
+    }
     return {
       check,
       status: "green",
@@ -901,6 +1089,7 @@ export class RestoreCheckService {
     if (node.tmuxAttachCommand) {
       return { check: `seat.${session}.resume-path`, status: "green", evidence: node.tmuxAttachCommand, remediation: "" };
     }
+    if (node.keptDownForRestore && !runningOrAttached(node)) return this.keptDownCheck(`seat.${session}.resume-path`, node);
     return {
       check: `seat.${session}.resume-path`, status: "yellow",
       evidence: "No attach command available",
@@ -910,10 +1099,12 @@ export class RestoreCheckService {
     };
   }
 
-  private checkStartupContext(node: NodeInventoryEntry, rigName: string): { check: CheckEntry } | { unknownChecks: CheckEntry[] } {
+  private checkStartupContext(node: NodeInventoryEntry, rigName: string, notRestored?: ReadonlySet<string>):
+    { check: CheckEntry } | { unknownChecks: CheckEntry[] } {
     const session = node.canonicalSessionName ?? node.logicalId;
     const check = `seat.${session}.startup-context`;
-    const runningReady = node.sessionStatus === "running" && node.startupStatus === "ready";
+    if (node.keptDownForRestore && !runningOrAttached(node)) return { check: this.keptDownCheck(check, node) };
+    const runningReady = runningOrAttached(node) && node.startupStatus === "ready";
 
     if (!node.nodeId) {
       return {
@@ -942,6 +1133,19 @@ export class RestoreCheckService {
         // A seat that only ever resumed or was attached has a resume token and no saved startup context. Restore tries its
         // saved conversation without replaying a saved startup plan, as on any resume (a resume replays no startup context).
         // A pod-aware seat's restore names the gap; a legacy seat's resume path is unchanged and names none.
+        // A member outside the restore snapshot's roster (joined later with `rig attach --self`, say) isn't restored:
+        // restore leaves it attached as it is, so its saved conversation isn't tried.
+        if (seatResumes(node) && notRestored?.has(node.nodeId)) {
+          return {
+            check: {
+              check,
+              status: "yellow",
+              evidence: `${probe.evidence}. Restore leaves ${session} attached and doesn't restore it: it isn't in this rig's restore roster.`,
+              remediation: "No startup-context repair is needed: restore doesn't touch this member.",
+              remediationSafe: false,
+            },
+          };
+        }
         if (seatResumes(node)) {
           return {
             check: {
@@ -975,7 +1179,7 @@ export class RestoreCheckService {
       )),
       projectionEntries: probe.projectionEntries.map((entry) => (
         typeof entry.sourcePath === "string"
-          ? reanchorShippedProjectionEntry({ ...entry, sourcePath: entry.sourcePath }, undefined, this.deps.exists)
+          ? reanchorShippedProjectionEntry({ ...entry, sourcePath: entry.sourcePath }, undefined, this.deps.exists, this.deps.stateDir)
           : entry
       )),
     };
@@ -1093,8 +1297,10 @@ export class RestoreCheckService {
       };
     }
 
-    // Current Claude activity hooks are selected as a runtime resource and
-    // delivered by ClaudeCodeAdapter: settings in the seat CWD, relay in instance state.
+    if (node.keptDownForRestore && !runningOrAttached(node)) return this.keptDownCheck(`seat.${session}.hooks`, node);
+
+    // Current Claude activity hooks are selected as a runtime resource. Managed
+    // launches compose them in session settings, with the relay in instance state.
     // Do not require the retired internal control-plane shell hooks on public installs.
     const startup = node.nodeId ? this.deps.getStartupContext(node.nodeId) : null;
     if (startup?.status === "ok" && !startup.projectionEntries.some((entry) => (
@@ -1122,12 +1328,19 @@ export class RestoreCheckService {
           remediationSafe: false,
         };
       }
-      if (!this.deps.exists(relayPath) || !this.deps.exists(settingsPath)) {
+      if (!this.deps.exists(relayPath)) {
         return {
           check: `seat.${session}.hooks`, status: "yellow",
-          evidence: `Claude activity hook delivery is incomplete: expected relay ${relayPath} and settings ${settingsPath}`,
-          remediation: "Relaunch the seat to project its selected Claude activity hooks",
+          evidence: `Claude activity hooks are selected, but the relay is unavailable at ${relayPath}`,
+          remediation: "Relaunch the seat to stage its selected Claude activity relay",
           remediationSafe: false,
+        };
+      }
+      if (!this.deps.exists(settingsPath)) {
+        return {
+          check: `seat.${session}.hooks`, status: "yellow",
+          evidence: "Claude activity hooks are selected for launch and the relay is present. This check has no project-local settings to inspect and has not verified native hook execution.",
+          remediation: "",
         };
       }
       let settings: unknown;
@@ -1160,8 +1373,8 @@ export class RestoreCheckService {
       }
       return {
         check: `seat.${session}.hooks`, status: "yellow",
-        evidence: `Claude activity-hook settings at ${settingsPath} are missing relay entries for: ${missingEvents.join(", ")}`,
-        remediation: "Relaunch the seat to project its selected Claude activity hooks",
+        evidence: `No usable project-local relay entry in ${settingsPath} for ${missingEvents.join(", ")}. This check cannot verify hooks supplied in launch settings.`,
+        remediation: "",
         remediationSafe: false,
       };
     }
@@ -1177,15 +1390,17 @@ export class RestoreCheckService {
   }
 
   private requiredClaudeActivityHookEvents(): string[] {
-    // PermissionRequest is an optional diagnostic. Older same-version plugin/settings bytes
+    // PermissionRequest and the elicitation pair are optional observations. Older same-version plugin/settings bytes
     // remain authoritative until normal release/projection; retain all prior readiness duties.
-    return (this.deps.getClaudeActivityHookEvents?.() ?? []).filter(event => event !== "PermissionRequest");
+    const optional = new Set(["PermissionRequest", "Elicitation", "ElicitationResult"]);
+    return (this.deps.getClaudeActivityHookEvents?.() ?? []).filter(event => !optional.has(event));
   }
 
   private inspectCorePlugin(entries: StartupContextProjectionEntry[]): { status: "green" | "yellow"; evidence: string } | null {
+    // A plugin selected under the OpenRig home is read in this instance's home, as restore will launch it.
     const dir = selectedCorePluginDir(pluginPathsOf(entries.map(entry => ({
-      category: entry.category ?? "", absolutePath: entry.absolutePath,
-    }))), this.deps.stateDir ? join(this.deps.stateDir, "plugins") : undefined);
+      category: entry.category ?? "", absolutePath: entry.absolutePath, resourcePath: entry.resourcePath, sourcePath: entry.sourcePath,
+    })), this.deps.stateDir), this.deps.stateDir ? join(this.deps.stateDir, "plugins") : undefined);
     if (!dir) return null;
     try {
       const manifest: unknown = JSON.parse(this.deps.readFile(join(dir, ".claude-plugin", "plugin.json")));
@@ -1476,20 +1691,20 @@ export class RestoreCheckService {
       }
       return {
         status: "not_needed",
-        summary: "All observable rigs are already running/ready; no recovery action needed.",
+        summary: "Every seat that whole-rig restore would start is running/ready; no recovery action needed.",
         actions: [],
         blocked: [],
         unknown: [],
       };
     }
 
-    const allReady = recoveryInputs.every((input) => !input.snapshotLookupError
-      && input.runningReadyNodes === input.expectedNodes
+    const noRecoveryNeeded = recoveryInputs.every((input) => !input.snapshotLookupError
+      && !input.needsRecovery
       && !input.blockingChecks.some((check) => this.classifyRecoveryBlockingCheck(check) === "restore_input"));
-    if (allReady) {
+    if (noRecoveryNeeded) {
       return {
         status: "not_needed",
-        summary: "All observable rigs are already running/ready; no recovery action needed.",
+        summary: "Every seat that whole-rig restore would start is running/ready; no recovery action needed.",
         actions: [],
         blocked: [],
         unknown: [],
@@ -1522,7 +1737,7 @@ export class RestoreCheckService {
         });
         continue;
       }
-      if (input.runningReadyNodes === input.expectedNodes) continue;
+      if (!input.needsRecovery) continue;
 
       if (input.latestSnapshot) {
         actions.push({
@@ -1593,7 +1808,7 @@ export class RestoreCheckService {
     unknown: RecoveryIssue[],
   ): string {
     if (status === "not_needed") {
-      return "All observable rigs are already running/ready; no recovery action needed.";
+      return "Every seat that whole-rig restore would start is running/ready; no recovery action needed.";
     }
     if (status === "unknown") {
       return `Recovery status could not be inspected completely; ${actions.length} actionable, ${blocked.length} blocked, ${unknown.length} unknown.`;
@@ -1602,6 +1817,59 @@ export class RestoreCheckService {
       return `${actions.length} ${pluralize(actions.length, "rig")} can be recovered by known OpenRig command; ${blocked.length} ${pluralize(blocked.length, "rig")} blocked; ${unknown.length} unknown.`;
     }
     return `${blocked.length} ${pluralize(blocked.length, "rig")} blocked; ${actions.length} actionable; ${unknown.length} unknown.`;
+  }
+
+  /**
+   * #3218 item 3: agents with the same recorded conversation (running, whatever their policy, or not running and
+   * resumable), each named with its recorded status as it is ("unknown" when there is none),
+   * named on each evaluated agent with the others (also those of a rig left out by --rig). A caveat with no remediation:
+   * restore is not refused, no agent is stopped and none is picked. A rig whose agents cannot be read, or an agent whose saved resume
+   * data is not readable, is named as an unavailable comparison.
+   */
+  private checkSharedConversations(inputs: RigRollupInput[], allRigs: Array<{ rigId: string; name: string }>): CheckEntry[] {
+    const label = (node: NodeInventoryEntry) => node.canonicalSessionName ?? `${node.logicalId}@${node.rigName}`;
+    const evaluated = new Set(inputs.map((input) => input.rig.rigId));
+    const seats: Array<{ node: NodeInventoryEntry; input?: RigRollupInput }> = [];
+    const out: CheckEntry[] = [];
+    for (const input of inputs) {
+      for (const node of input.nodes) if (holdsRecordedConversation(node)) seats.push({ node, input });
+    }
+    for (const rig of allRigs) {
+      if (evaluated.has(rig.rigId)) continue;
+      let nodes: NodeInventoryEntry[];
+      try {
+        nodes = this.deps.getNodeInventory(rig.rigId);
+      } catch (err) {
+        out.push({
+          check: `rig.${rig.name}.shared-conversation`,
+          status: "yellow",
+          evidence: `The shared-conversation comparison with ${rig.name}'s agents is unavailable: ${err instanceof Error ? err.message : String(err)}`,
+          remediation: "",
+        });
+        continue;
+      }
+      for (const node of nodes) if (holdsRecordedConversation(node)) seats.push({ node });
+    }
+    const { groups, unavailable } = compareConversations(seats.map(({ node }) => ({
+      seat: label(node),
+      state: node.sessionStatus ?? "unknown",
+      resumeType: node.resumeType,
+      resumeToken: node.resumeToken,
+    })));
+    const emit = (node: NodeInventoryEntry, input: RigRollupInput | undefined, evidence: string) => {
+      const check: CheckEntry = { check: `seat.${node.canonicalSessionName ?? node.logicalId}.shared-conversation`, status: "yellow", evidence, remediation: "" };
+      input?.checks.push(check);
+      out.push(check);
+    };
+    for (const group of groups) {
+      for (const { node, input } of seats) {
+        if (input && group.seats.some((entry) => entry.seat === label(node))) emit(node, input, describeSharedConversation(group));
+      }
+    }
+    for (const { node, input } of seats) {
+      if (unavailable.includes(label(node))) emit(node, input, describeUnavailable([label(node)]));
+    }
+    return out;
   }
 
   private buildRigRollup(input: RigRollupInput): RigRestoreRollup {
@@ -1626,7 +1894,7 @@ export class RestoreCheckService {
       const nodeChecks = input.checks.filter((check) => check.check.startsWith(`seat.${session}.`));
       const hasBlocking = nodeChecks.some((check) => check.status === "red");
       const hasCaveat = nodeChecks.some((check) => check.status === "yellow");
-      const runningReady = Boolean(node.canonicalSessionName) && node.sessionStatus === "running" && node.startupStatus === "ready";
+      const runningReady = isRunningReady(node);
       if (runningReady) runningReadyNodes += 1;
       if (hasBlocking) blockedNodes += 1;
       else if (hasCaveat) caveatNodes += 1;

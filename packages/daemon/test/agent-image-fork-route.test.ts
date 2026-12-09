@@ -15,17 +15,15 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { ulid } from "ulid";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { AgentImageLibraryService } from "../src/domain/agent-images/agent-image-library-service.js";
 import { evaluateProtection } from "../src/domain/agent-images/evidence-guard.js";
 import { agentImagesRoutes } from "../src/routes/agent-images.js";
 import type { SnapshotCapturer } from "../src/domain/agent-images/snapshot-capturer.js";
 import type { PodRigInstantiator, AddMemberOutcome } from "../src/domain/rigspec-instantiator.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { prepareSeatLaunchAdditions, seatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
 import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 const NATIVE_SECRET = "NATIVE-RESUME-ID-MUST-STAY-DAEMON-LOCAL";
@@ -49,8 +47,7 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
     specRoot = join(tmp, "specs");
     mkdirSync(libRoot, { recursive: true });
     mkdirSync(specRoot, { recursive: true });
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
   });
 
@@ -151,6 +148,22 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ error: "permission_rules_unavailable", message: expect.stringContaining("Repair the rules") });
     expect(addMember).not.toHaveBeenCalled();
+  });
+
+  it("forks the source's current auto mode block, and forks without an unreadable one, naming it", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const source = rigRepo.getRig(rigRepo.findRigsByName("src-rig")[0]!.id)!.nodes[0]!;
+    const block = { environment: ["$defaults", "Source control: github.com/acme"], classifyAllShell: true };
+    db.prepare("UPDATE nodes SET claude_auto_mode_json=? WHERE id=?").run(JSON.stringify(block), source.id);
+    const addMember = vi.fn(async () => ({ ok: true, result: { podId: "p1", podNamespace: "dev", node: { logicalId: "dev.child", nodeId: "child", status: "launched" } } }) as AddMemberOutcome);
+    const response = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "child" });
+    expect(response.status).toBe(201);
+    expect((addMember.mock.calls[0] as unknown[])[2]).toMatchObject({ claude_auto_mode: block });
+    db.prepare("UPDATE nodes SET claude_auto_mode_json='broken' WHERE id=?").run(source.id);
+    const broken = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "child2" });
+    expect(broken.status).toBe(201);
+    expect(await broken.json()).toMatchObject({ ok: true, claudeAutoModeNote: expect.stringMatching(/left out of the fork.*--clear-auto-mode/) });
+    expect((addMember.mock.calls[1] as unknown[])[2]).not.toHaveProperty("claude_auto_mode");
   });
 
   it("forks a Codex source's current envelope as an independent copy, and names an unreadable one", async () => {
