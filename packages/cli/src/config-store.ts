@@ -164,6 +164,7 @@ export interface RiggedConfig {
       activeWakeIntervalSeconds: number;
       autoRegister: string;
       optInSessions: string;
+      pendingRowsSessions: string;
     };
   };
   snapshots: {
@@ -387,6 +388,7 @@ const DEFAULTS = {
       activeWakeIntervalSeconds: 900,
       autoRegister: "off",
       optInSessions: "",
+      pendingRowsSessions: "",
     },
   },
   snapshots: {
@@ -581,6 +583,7 @@ export const VALID_KEYS = [
   // the daemon settings-store keys (see there for semantics).
   "policies.idle_gate_qitem.auto_register",
   "policies.idle_gate_qitem.opt_in_sessions",
+  "policies.idle_gate_qitem.pending_rows_sessions",
   "policies.seat_scale.enabled",
   "policies.seat_scale.observe",
   "policies.seat_scale.idle_threshold_minutes",
@@ -743,6 +746,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "policies.idle_gate_qitem.active_wake_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.auto_register": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_AUTO_REGISTER" },
   "policies.idle_gate_qitem.opt_in_sessions": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_OPT_IN_SESSIONS" },
+  "policies.idle_gate_qitem.pending_rows_sessions": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_PENDING_ROWS_SESSIONS" },
   "policies.seat_scale.enabled": { primary: "OPENRIG_POLICIES_SEAT_SCALE_ENABLED" },
   "policies.seat_scale.observe": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OBSERVE" },
   "policies.seat_scale.idle_threshold_minutes": { primary: "OPENRIG_POLICIES_SEAT_SCALE_IDLE_THRESHOLD_MINUTES" },
@@ -874,6 +878,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "policies.idle_gate_qitem.active_wake_interval_seconds": ["policies", "idleGateQitem", "activeWakeIntervalSeconds"],
   "policies.idle_gate_qitem.auto_register": ["policies", "idleGateQitem", "autoRegister"],
   "policies.idle_gate_qitem.opt_in_sessions": ["policies", "idleGateQitem", "optInSessions"],
+  "policies.idle_gate_qitem.pending_rows_sessions": ["policies", "idleGateQitem", "pendingRowsSessions"],
   "policies.seat_scale.enabled": ["policies", "seatScale", "enabled"],
   "policies.seat_scale.observe": ["policies", "seatScale", "observe"],
   "policies.seat_scale.idle_threshold_minutes": ["policies", "seatScale", "idleThresholdMinutes"],
@@ -1678,6 +1683,7 @@ export class ConfigStore {
           activeWakeIntervalSeconds: v("policies.idle_gate_qitem.active_wake_interval_seconds") as number,
           autoRegister: v("policies.idle_gate_qitem.auto_register") as string,
           optInSessions: v("policies.idle_gate_qitem.opt_in_sessions") as string,
+          pendingRowsSessions: v("policies.idle_gate_qitem.pending_rows_sessions") as string,
         },
       },
       snapshots: {

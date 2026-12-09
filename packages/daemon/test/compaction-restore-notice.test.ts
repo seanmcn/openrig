@@ -641,6 +641,9 @@ describe("notices whose compaction debt ended without a delivery", () => {
     const f = await fixture();
     try {
       const older = await f.restore("gone-seat-attempt");
+      // The listing orders by ts_created alone, so a newer row sharing the older one's millisecond could sort past it.
+      const olderCreated = f.queue.getById(older)!.tsCreated;
+      while (new Date().toISOString() <= olderCreated) await new Promise(resolve => setTimeout(resolve, 1));
       for (let i = 0; i < 1000; i++) await f.restore(`kept-${i}`, "kept@demo");
       for (let pass = 0; pass < 2; pass++) closeNoticesOfRemovedSeats(f.queue, (name) => name === "kept@demo");
       expect(f.queue.getById(older)?.state).toBe("pending");

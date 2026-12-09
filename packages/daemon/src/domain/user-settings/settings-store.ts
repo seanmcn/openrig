@@ -196,8 +196,15 @@ export const SETTINGS_VALID_KEYS = [
   // opt_in_sessions is a comma-separated list of canonical session names that
   // get a job while the mode is off. Existing registered jobs always survive
   // and keep being maintained regardless of either key.
+  //
+  // pending_rows_sessions is a comma-separated list of canonical session names
+  // whose job watches every row pending for the seat, not only gate rows. A
+  // seat named there gets a job as if it were in opt_in_sessions. It is for a
+  // coordinating seat whose ordinary rows nothing else re-wakes: a create-time
+  // wake that lands mid-turn is never re-sent, and the stuck sweep waits an hour.
   "policies.idle_gate_qitem.auto_register",
   "policies.idle_gate_qitem.opt_in_sessions",
+  "policies.idle_gate_qitem.pending_rows_sessions",
   "policies.seat_scale.enabled",
   "policies.seat_scale.observe",
   "policies.seat_scale.idle_threshold_minutes",
@@ -370,6 +377,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "policies.idle_gate_qitem.active_wake_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.auto_register": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_AUTO_REGISTER" },
   "policies.idle_gate_qitem.opt_in_sessions": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_OPT_IN_SESSIONS" },
+  "policies.idle_gate_qitem.pending_rows_sessions": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_PENDING_ROWS_SESSIONS" },
   "policies.seat_scale.enabled": { primary: "OPENRIG_POLICIES_SEAT_SCALE_ENABLED" },
   "policies.seat_scale.observe": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OBSERVE" },
   "policies.seat_scale.idle_threshold_minutes": { primary: "OPENRIG_POLICIES_SEAT_SCALE_IDLE_THRESHOLD_MINUTES" },
@@ -498,6 +506,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "policies.idle_gate_qitem.active_wake_interval_seconds": ["policies", "idleGateQitem", "activeWakeIntervalSeconds"],
   "policies.idle_gate_qitem.auto_register": ["policies", "idleGateQitem", "autoRegister"],
   "policies.idle_gate_qitem.opt_in_sessions": ["policies", "idleGateQitem", "optInSessions"],
+  "policies.idle_gate_qitem.pending_rows_sessions": ["policies", "idleGateQitem", "pendingRowsSessions"],
   "policies.seat_scale.enabled": ["policies", "seatScale", "enabled"],
   "policies.seat_scale.observe": ["policies", "seatScale", "observe"],
   "policies.seat_scale.idle_threshold_minutes": ["policies", "seatScale", "idleThresholdMinutes"],
@@ -899,6 +908,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     // B6 — NOT default-on by founder ruling; "all" is the explicit fleet opt-in.
     case "policies.idle_gate_qitem.auto_register": return "off";
     case "policies.idle_gate_qitem.opt_in_sessions": return "";
+    case "policies.idle_gate_qitem.pending_rows_sessions": return "";
     case "policies.seat_scale.enabled": return false;
     case "policies.seat_scale.observe": return true;
     case "policies.seat_scale.idle_threshold_minutes": return 240;
